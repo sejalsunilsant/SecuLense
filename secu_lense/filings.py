@@ -47,6 +47,45 @@ def fetch_filings(ticker: str, cik: str, start: str, end: str, user_agent: str, 
         out.append(meta)
     return out
 
+def fetch_sec_filings_metadata(tickers: list[str], start: str = "2020-01-01", end: str | None = None, user_agent: str = "SecuLense research@seculense.org", session=requests) -> list[dict]:
+    """Fast ingestion of real SEC EDGAR 10-K and 10-Q filing metadata without full HTML download."""
+    out = []
+    for ticker in tickers:
+        try:
+            cik = get_ticker_cik(ticker, session=session, user_agent=user_agent)
+            url = SUBMISSIONS.format(cik=str(cik).zfill(10))
+            resp = session.get(url, headers={"User-Agent": user_agent}, timeout=20)
+            if resp.status_code != 200:
+                continue
+            recent = resp.json().get("filings", {}).get("recent", {})
+            for i, form in enumerate(recent.get("form", [])):
+                if form not in ("10-K", "10-Q", "10-K/A", "10-Q/A"):
+                    continue
+                date = recent["filingDate"][i]
+                if start and date < start:
+                    continue
+                if end and date > end:
+                    continue
+                acc = recent["accessionNumber"][i]
+                doc = recent["primaryDocument"][i]
+                acc_path = acc.replace("-", "")
+                row = {
+                    "accessionNumber": acc,
+                    "form": form,
+                    "filingDate": date,
+                    "acceptanceDateTime": recent.get("acceptanceDateTime", [None]*len(recent.get("form", [])))[i],
+                    "reportDate": recent.get("reportDate", [None]*len(recent.get("form", [])))[i],
+                    "primary_doc_url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc_path}/{doc}",
+                }
+                meta = normalize_metadata(row, ticker, cik)
+                meta["data_source"] = "sec_edgar_api"
+                meta["is_synthetic"] = False
+                out.append(meta)
+            time.sleep(0.08)
+        except Exception:
+            pass
+    return out
+
 def clean_html(raw: str) -> str:
     if BeautifulSoup is not None:
         soup=BeautifulSoup(raw, "html.parser")

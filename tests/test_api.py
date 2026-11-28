@@ -18,6 +18,9 @@ from secu_lense.server.app import (
     WatchlistToggleRequest,
     refresh_lakehouse,
     lakehouse_status,
+    run_model_predict,
+    get_models_monitoring,
+    PredictRequest,
 )
 
 
@@ -50,6 +53,26 @@ class TestSecuLenseFastAPI(unittest.TestCase):
         res = get_model_metadata({"id": 1, "username": "test"})
         self.assertTrue(res.get("available"))
         self.assertIn("targets", res)
+
+    def test_model_prediction_and_monitoring_endpoints(self):
+        user = {"id": 1, "username": "test"}
+        # 1. Monitoring summary
+        mon = get_models_monitoring(user)
+        self.assertIn("status", mon)
+        self.assertIn("models", mon)
+
+        # 2. Risk classification prediction
+        req_risk = PredictRequest(ticker="AAPL", task="risk_classification")
+        pred_risk = run_model_predict(req_risk, user)
+        self.assertIn(pred_risk.get("status"), ("success", "available"))
+        self.assertIn("risk_rating", pred_risk)
+        self.assertIsNotNone(pred_risk.get("predicted_value"))
+
+        # 3. Volatility forecast prediction
+        req_vol = PredictRequest(ticker="NVDA", task="volatility_prediction")
+        pred_vol = run_model_predict(req_vol, user)
+        self.assertIn(pred_vol.get("status"), ("success", "available"))
+        self.assertIn("risk_rating", pred_vol)
 
     def test_quality_report_endpoint(self):
         res = get_data_quality_report({"id": 1, "username": "test"})
@@ -107,13 +130,24 @@ class TestSecuLenseFastAPI(unittest.TestCase):
         self.assertEqual(res["category"], "diffs")
         self.assertIn("paragraph changes", res["answer"].lower())
 
+    def test_copilot_capabilities_lookup(self):
+        req = CopilotRequest(question="what can you do")
+        res = ask_copilot(req, {"id": 1, "username": "test"})
+        self.assertEqual(res["category"], "capabilities")
+        self.assertIn("model intelligence", res["answer"].lower())
+
+    def test_copilot_recommendations_lookup(self):
+        req = CopilotRequest(question="where should we dive")
+        res = ask_copilot(req, {"id": 1, "username": "test"})
+        self.assertEqual(res["category"], "recommendations")
+        self.assertIn("recommended research", res["answer"].lower())
+
     def test_spark_status_endpoint(self):
         from secu_lense.server.app import spark_status
         res = spark_status({"id": 1, "username": "test"})
         self.assertIn("available", res)
         self.assertIn("engine", res)
         self.assertIn("registered_views", res)
-
 
     def test_lakehouse_endpoints(self):
         user = {"id": 1, "username": "test"}
