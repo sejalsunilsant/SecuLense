@@ -71,7 +71,7 @@ test('Lense horizontal sticky subnav contains Screener-standard sections without
 test('Chatbot assistant is branded as Secu AI across floating trigger and drawer', () => {
   const CHATBOT_CONFIG = {
     brandName: 'Secu AI',
-    triggerLabel: '✦ Secu AI',
+    triggerLabel: ' Secu AI',
     triggerCloseLabel: 'Close Secu AI',
     drawerTitle: 'Secu AI',
   };

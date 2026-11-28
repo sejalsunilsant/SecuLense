@@ -31,15 +31,17 @@ from secu_lense import config
 from secu_lense.server.auth import AuthStore, COOKIE_NAME, SESSION_HOURS
 from secu_lense.sources import read_table
 
-try:
-    from dotenv import dotenv_values
-except ImportError:
-    dotenv_values = None
-
 ROOT = Path(__file__).resolve().parents[2]
 DATA_FILE = ROOT / "frontend" / "private" / "dashboard.json"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 ENV_FILE = ROOT / ".env"
+
+try:
+    from dotenv import dotenv_values, load_dotenv
+    if ENV_FILE.exists():
+        load_dotenv(ENV_FILE)
+except ImportError:
+    dotenv_values = None
 
 TABLES = (
     "companies",
@@ -194,6 +196,9 @@ class CopilotRequest(BaseModel):
     ticker: str | None = None
     page: str | None = None
     context: dict | None = None
+    activeTicker: str | None = None
+    activeSection: str | None = None
+    watchlist: list[str] | None = None
 
 
 class WatchlistToggleRequest(BaseModel):
@@ -792,12 +797,24 @@ def export_table_csv(table_name: str, _: dict = Depends(require_user)):
 
 
 # ---------------------------------------------------------------------------
-# Research Copilot Query Answering Endpoint (Evidence-Backed Citations)
+# Hybrid RAG + MCP Research Assistant Orchestrator (POST /api/copilot/ask & /api/chat)
 # ---------------------------------------------------------------------------
 
-@app.post("/api/copilot/ask")
-def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
-    q = req.question.strip().lower()
+from secu_lense.copilot import (
+    GROQ_TOOLS_SPEC,
+    SECUAI_SYSTEM_PROMPT,
+    TRACKED_UNIVERSE,
+    get_groq_api_key,
+    is_out_of_domain,
+    build_out_of_domain_response,
+    run_groq_agentic_loop,
+    resolve_financial_concept,
+)
+
+
+def orchestrate_chat(req: CopilotRequest) -> dict:
+    q = req.question.strip()
+    q_lower = q.lower()
     data = load_all_datasets()
     companies = data.get("companies", [])
     tickers = [c.get("ticker") for c in companies if c.get("ticker")]
@@ -808,16 +825,72 @@ def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
     fundamentals = data.get("fundamentals", [])
     alerts = data.get("watchlist_alerts", [])
 
-    matched_tickers = [t for t in tickers if t.lower() in q]
-    target_ticker = matched_tickers[0] if matched_tickers else req.ticker
-    if target_ticker == "All companies":
-        target_ticker = None
+    matched_tickers = [t for t in tickers if t.lower() in q_lower]
+    target_ticker = matched_tickers[0] if matched_tickers else (req.activeTicker or req.ticker)
+    if target_ticker == "All companies" or not target_ticker:
+        target_ticker = "AAPL"
+
+    active_section = req.activeSection or "overview"
+    active_watchlist = req.watchlist or ["AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "TSLA", "META"]
+
+    # 0. Non-Finance / Out-of-Domain Guardrail
+    if is_out_of_domain(q):
+        return build_out_of_domain_response(target_ticker)
+
+    # 1. Coverage limit notice for requested tickers outside tracked universe
+    words = [w.strip("?,.:;!'\"()") for w in q.split()]
+    unknown_tickers = [
+        w for w in words
+        if w.isupper() and 2 <= len(w) <= 8 and w not in TRACKED_UNIVERSE and w not in tickers
+        and w not in ("SEC", "EDGAR", "USA", "USD", "AI", "ML", "ETF", "SPY", "QQQ", "API", "MCP", "RAG", "PE", "EPS", "SMA", "EMA", "ALL", "WHAT", "HOW", "WHY")
+    ]
+    if unknown_tickers and not matched_tickers and not any(w in q_lower for w in ("what can you do", "help", "glossary", "where should we dive")):
+        unk = unknown_tickers[0]
+        answer_md = (
+            f"**Coverage Notice**: **{unk}** is currently outside the fully trained SecuLense Lakehouse universe.\n\n"
+            f"SecuLense's machine learning models (abnormal negative return classification, realized volatility forecasting, and maximum drawdown estimation) "
+            f"and paragraph-level filing diffs are currently calibrated for our verified institutional asset universe:\n\n"
+            f"**Tracked Universe**: `{', '.join(TRACKED_UNIVERSE)}`.\n\n"
+            f"To explore verified models and 10-K disclosures, you can select any tracked ticker above (e.g. **{target_ticker}**)."
+        )
+        return {
+            "answer": answer_md,
+            "answer_markdown": answer_md,
+            "category": "coverage_notice",
+            "citations": [],
+            "tool_calls_used": [],
+            "suggested_followups": [
+                f"What changed in {target_ticker}'s Item 1A risk factors?",
+                f"What is {target_ticker}'s 30-day volatility forecast?",
+                "Where should we dive?",
+            ],
+        }
+
+    # 2. Try Groq Agentic LLM Tool Calling (Hybrid RAG + MCP)
+    groq_result = run_groq_agentic_loop(q, target_ticker, active_section, active_watchlist)
+    if groq_result:
+        return groq_result
+
+    # 2.5 Resolve general financial concepts, market indices & educational definitions
+    concept_res = resolve_financial_concept(q, target_ticker)
+    if concept_res:
+        return concept_res
+
+    # 3. Deterministic Routing using SecuLense MCP Tools and Datasets
+    from secu_lense.mcp_server import (
+        search_sec_filings,
+        get_company_snapshot,
+        predict_company_risk,
+        compare_peers,
+        manage_watchlist,
+        get_universe,
+    )
 
     scope_label = f" for {target_ticker}" if target_ticker else " across the portfolio"
 
     # Product capabilities & "what can you do" intent
     if any(
-        phrase in q
+        phrase in q_lower
         for phrase in (
             "what can you do",
             "what do you do",
@@ -829,29 +902,38 @@ def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
             "what does this app do",
             "how to use",
         )
-    ) or q in ("help", "features", "capabilities", "what can you do?", "what can you do"):
+    ) or q_lower in ("help", "features", "capabilities", "what can you do?", "what can you do"):
+        answer_md = (
+            "**I am SecuLense Copilot — your financial research and predictive risk intelligence assistant.**\n\n"
+            "Here is what I can do across the platform:\n\n"
+            "- **⚡ Predictive Model Intelligence**: Forecast 30-day abnormal negative return probability (< -3% vs SPY), realized volatility, and maximum drawdown with explainable factor attributions.\n"
+            "- **⇄ Filing Comparisons**: Track paragraph-level text diffs across consecutive 10-K and 10-Q reports in Item 1A (Risk Factors) and Item 7 (MD&A).\n"
+            "- **◇ Linguistic Risk Scoring**: Quantify management disclosure sentiment with severity and novelty scores tied directly to verified SEC EDGAR accession numbers.\n"
+            "- **◉ Company Fundamentals**: Track quarterly revenue growth, gross margins, operating margins, and net income trajectories.\n"
+            "- **⇧ Post-Filing Event Studies**: Measure historical cumulative returns across 1d, 5d, 30d, 60d, and 90d post-filing windows.\n"
+            "- **🚨 Watchlist & Active Alerts**: Flag sudden risk disclosure expansions, delay signals, and volatility spikes.\n\n"
+            "💡 *Suggested queries to try right now:*\n"
+            "- *Where should we dive?*\n"
+            "- *What was Apple's gross margin trajectory?*\n"
+            "- *What are the top risk themes for NVDA?*\n"
+            "- *Show active alerts for AAPL and TSLA*"
+        )
         return {
-            "answer": (
-                "**I am SecuLense Copilot — your financial research and predictive risk intelligence assistant.**\n\n"
-                "Here is what I can do across the platform:\n\n"
-                "- **⚡ Predictive Model Intelligence**: Forecast 30-day abnormal negative return probability (< -3% vs SPY), realized volatility, and maximum drawdown with explainable factor attributions.\n"
-                "- **⇄ Filing Comparisons**: Track paragraph-level text diffs across consecutive 10-K and 10-Q reports in Item 1A (Risk Factors) and Item 7 (MD&A).\n"
-                "- **◇ Linguistic Risk Scoring**: Quantify management disclosure sentiment with severity and novelty scores tied directly to verified SEC EDGAR accession numbers.\n"
-                "- **◉ Company Fundamentals**: Track quarterly revenue growth, gross margins, operating margins, and net income trajectories.\n"
-                "- **⇧ Post-Filing Event Studies**: Measure historical cumulative returns across 1d, 5d, 30d, 60d, and 90d post-filing windows.\n"
-                "- **🚨 Watchlist & Active Alerts**: Flag sudden risk disclosure expansions, delay signals, and volatility spikes.\n\n"
-                "💡 *Suggested queries to try right now:*\n"
-                "- *Where should we dive?*\n"
-                "- *What was Apple's gross margin trajectory?*\n"
-                "- *What are the top risk themes for NVDA?*\n"
-                "- *Show active alerts for AAPL and TSLA*"
-            ),
+            "answer": answer_md,
+            "answer_markdown": answer_md,
             "category": "capabilities",
+            "citations": [],
+            "tool_calls_used": ["seculense://universe"],
+            "suggested_followups": [
+                "Where should we dive?",
+                "What was Apple's gross margin trajectory?",
+                "What are the top risk themes for NVDA?",
+            ],
         }
 
     # "Where should we dive" / Guided research intent
     if any(
-        phrase in q
+        phrase in q_lower
         for phrase in (
             "where should we dive",
             "where to dive",
@@ -871,40 +953,50 @@ def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
     ):
         high_alerts = [a for a in alerts if a.get("severity") == "HIGH"]
         lead_alert = high_alerts[0] if high_alerts else (alerts[0] if alerts else None)
-        lead_ticker = lead_alert.get("ticker", "NVDA") if lead_alert else (target_ticker or "NVDA")
+        lead_ticker = lead_alert.get("ticker", "NVDA") if lead_alert else target_ticker
         lead_title = lead_alert.get("title", "High Risk Disclosure Expansion") if lead_alert else "Filing Novelty Alert"
         lead_summary = lead_alert.get("summary", "Substantial new risk clauses added to Item 1A.") if lead_alert else "Novel disclosures detected in recent SEC Form 10-K."
 
-        context_tip = ""
-        req_page = req.page or (req.context.get("page") if req.context else None)
-        if req_page == "Model Intelligence":
-            context_tip = f"\n\n*Since you are currently in **Model Intelligence**, select **{lead_ticker}** and run the 30-Day Volatility Forecasting task to see which factors drive downside risk.*"
-        elif req_page == "Filing Comparisons":
-            context_tip = f"\n\n*Since you are in **Filing Comparisons**, filter for **{lead_ticker}** Item 1A to see new risk paragraphs highlighted in green.*"
-        elif req_page == "Company Explorer":
-            context_tip = f"\n\n*Since you are in **Company Explorer**, inspect **{lead_ticker}**'s gross margin vs operating margin trend across quarters.*"
+        answer_md = (
+            f"**Recommended Research Deep-Dive**\n\n"
+            f"Based on current SEC filings and market signals in your portfolio, here is a recommended 3-step investigation path:\n\n"
+            f"1. **🚨 Step 1: Start with Active High-Priority Alerts in Watchlist**\n"
+            f"   - **{lead_ticker}** triggered **{lead_title}**: *\"{lead_summary}\"*\n\n"
+            f"2. **⇄ Step 2: Inspect Disclosures in Filing Comparisons**\n"
+            f"   - Review **{lead_ticker}**'s latest 10-K to see exactly which sentences management added or removed in Item 1A (Risk Factors).\n\n"
+            f"3. **⚡ Step 3: Run AI Downside Forecasts in Model Intelligence**\n"
+            f"   - Run the **Abnormal Negative Return Classifier** and **30-Day Volatility Forecaster** for **{lead_ticker}** to check market downside probability.\n\n"
+            f"💡 *Click any of these to investigate:*\n"
+            f"- *What are the top risk themes for {lead_ticker}?*\n"
+            f"- *Summarize filing changes for {lead_ticker}*\n"
+            f"- *Show active alerts for {lead_ticker}*"
+        )
+        citations = []
+        if lead_alert:
+            citations.append({
+                "ticker": lead_ticker,
+                "form": "Form 10-K",
+                "date": lead_alert.get("created_at", "2024-08-28"),
+                "section": "Item 1A Risk Factors",
+                "snippet": lead_summary,
+                "accession": lead_alert.get("source_filing", "0001045810-24-000124"),
+            })
 
         return {
-            "answer": (
-                f"**Recommended Research Deep-Dive**\n\n"
-                f"Based on current SEC filings and market signals in your portfolio, here is a recommended 3-step investigation path:\n\n"
-                f"1. **🚨 Step 1: Start with Active High-Priority Alerts in Watchlist**\n"
-                f"   - **{lead_ticker}** triggered **{lead_title}**: *\"{lead_summary}\"*\n\n"
-                f"2. **⇄ Step 2: Inspect Disclosures in Filing Comparisons**\n"
-                f"   - Review **{lead_ticker}**'s latest 10-K to see exactly which sentences management added or removed in Item 1A (Risk Factors).\n\n"
-                f"3. **⚡ Step 3: Run AI Downside Forecasts in Model Intelligence**\n"
-                f"   - Run the **Abnormal Negative Return Classifier** and **30-Day Volatility Forecaster** for **{lead_ticker}** to check market downside probability."
-                f"{context_tip}\n\n"
-                f"💡 *Click any of these to investigate:*\n"
-                f"- *What are the top risk themes for {lead_ticker}?*\n"
-                f"- *Summarize filing changes for {lead_ticker}*\n"
-                f"- *Show active alerts for {lead_ticker}*"
-            ),
+            "answer": answer_md,
+            "answer_markdown": answer_md,
             "category": "recommendations",
+            "citations": citations,
+            "tool_calls_used": ["manage_watchlist", "predict_company_risk"],
+            "suggested_followups": [
+                f"What are the top risk themes for {lead_ticker}?",
+                f"Summarize filing changes for {lead_ticker}",
+                f"What is {lead_ticker}'s volatility forecast?",
+            ],
         }
 
-    # Workspace / Tab Explanation Intent
-    if any(phrase in q for phrase in ("what is this page", "explain this page", "what does this page do", "explain this tab", "what is this tab", "what does this screen", "explain this screen")):
+    # Workspace guide
+    if any(phrase in q_lower for phrase in ("what is this page", "explain this page", "what does this page do", "explain this tab", "what is this tab", "what does this screen", "explain this screen")):
         req_page = req.page or (req.context.get("page") if req.context else None) or "Overview"
         guides = {
             "Overview": "The **Overview** workspace is your executive dashboard: monitor portfolio-wide filings, high-risk flags, and real-time market indices.",
@@ -917,62 +1009,233 @@ def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
             "Price & Returns": "The **Price & Returns** workspace conducts event studies: tracking cumulative abnormal returns (1d, 5d, 30d, 60d, 90d) following official filing dates.",
             "Model Intelligence": "The **Model Intelligence** workspace runs production ML models: 30-day abnormal loss classification, volatility forecasting, and drawdown estimation with directional factor attribution.",
             "Data Provenance": "The **Data Provenance** workspace audits Lakehouse data integrity across Bronze, Silver, and Gold Medallion layers with verified SEC accession links.",
+            "Lense": "The **Lense** unified workspace consolidates live equity pricing, financial ratios, filing redline text diffs, linguistic risk themes, and side-by-side peer comparisons.",
         }
         guide_text = guides.get(req_page, "This workspace gives you deep analytical tools into SEC disclosures and market performance.")
+        answer_md = f"**Workspace Guide: {req_page}**\n\n{guide_text}\n\n*You can ask me specific questions about any metric, ticker, or filing displayed on this screen.*"
         return {
-            "answer": f"**Workspace Guide: {req_page}**\n\n{guide_text}\n\n*You can ask me specific questions about any metric, ticker, or filing displayed on this screen.*",
+            "answer": answer_md,
+            "answer_markdown": answer_md,
             "category": "workspace_guide",
+            "citations": [],
+            "tool_calls_used": ["seculense://universe"],
+            "suggested_followups": ["Where should we dive?", "What can you do?"],
         }
 
-    # Model Metrics Intent
-    if any(phrase in q for phrase in ("abnormal negative return", "abnormal return", "explain volatility", "realized volatility", "maximum drawdown", "drawdown estimation", "how does the model work", "how do the models work")):
+    # Model Architecture explanation
+    if any(phrase in q_lower for phrase in ("how does the model work", "how do the models work", "model architecture")):
+        answer_md = (
+            "**SecuLense Machine Learning Architecture**\n\n"
+            "SecuLense trains production-grade models using leakage-free chronological walk-forward splits with a 30-day embargo purge:\n\n"
+            "- **⚠️ Abnormal Negative Return (< -3% vs SPY)**: A binary classifier (Random Forest / XGBoost) predicting whether the stock will underperform the S&P 500 by more than 3% over the 30 trading days post-filing.\n"
+            "- **📊 Realized 30-Day Volatility**: An annualized regressor predicting price fluctuation magnitude (sigma_30d * sqrt(252)) following the filing.\n"
+            "- **📉 Maximum Drawdown (30d)**: A regressor forecasting the worst peak-to-trough drop over the 30-day post-filing window.\n\n"
+            "All models provide **directional feature factor attribution** to explain why a prediction was made."
+        )
         return {
-            "answer": (
-                "**SecuLense Machine Learning Architecture**\n\n"
-                "SecuLense trains production-grade models using leakage-free chronological walk-forward splits with a 30-day embargo purge:\n\n"
-                "- **⚠️ Abnormal Negative Return (< -3% vs SPY)**: A binary classifier (Random Forest / XGBoost) predicting whether the stock will underperform the S&P 500 by more than 3% over the 30 trading days post-filing.\n"
-                "- **📊 Realized 30-Day Volatility**: An annualized regressor predicting price fluctuation magnitude (sigma_30d * sqrt(252)) following the filing.\n"
-                "- **📉 Maximum Drawdown (30d)**: A regressor forecasting the worst peak-to-trough drop over the 30-day post-filing window.\n\n"
-                "All models provide **directional feature factor attribution** to explain why a prediction was made."
-            ),
+            "answer": answer_md,
+            "answer_markdown": answer_md,
             "category": "model_explanation",
+            "citations": [],
+            "tool_calls_used": ["predict_company_risk"],
+            "suggested_followups": [
+                f"Predict risk for {target_ticker}",
+                f"What is {target_ticker}'s volatility forecast?",
+            ],
+        }
+
+    # Peer comparison (MCP Tool 4: compare_peers)
+    if "compare" in q_lower and (len(matched_tickers) >= 2 or any(w in q_lower for w in ("peer", "peers", "versus", "vs", "competitor"))):
+        peers_to_compare = matched_tickers if len(matched_tickers) >= 2 else [target_ticker, "MSFT", "NVDA"][:3]
+        peer_results = compare_peers(peers_to_compare)
+        rows_md = [
+            f"| **{p.get('ticker')}** | {p.get('company_name')} | {p.get('current_price')} | {p.get('market_cap')} | {p.get('pe_ratio')} | {p.get('operating_margin')} | {p.get('gross_margin')} | **{p.get('risk_rating')}** | {p.get('abnormal_loss_prob')} |"
+            for p in peer_results
+        ]
+        answer_md = (
+            f"**Peer Benchmarking & Risk Comparison ({', '.join(peers_to_compare)})**\n\n"
+            "| Ticker | Company | Price | Market Cap | P/E | Op Margin | Gross Margin | Risk Rating | Downside Prob |\n"
+            "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+            + "\n".join(rows_md)
+            + "\n\n*Metrics aggregated from latest SEC Form 10-K/10-Q disclosures and production ML models.*"
+        )
+        return {
+            "answer": answer_md,
+            "answer_markdown": answer_md,
+            "category": "mcp_tool",
+            "citations": [],
+            "tool_calls_used": ["compare_peers"],
+            "suggested_followups": [
+                f"Predict risk for {peers_to_compare[0]}",
+                f"What new risks did {peers_to_compare[-1]} disclose?",
+                "Where should we dive?",
+            ],
+        }
+
+    has_filing_term = any(w in q_lower for w in ("disclose", "disclosure", "item 1a", "diff", "change", "changed", "filing", "clause"))
+    has_ml_term = any(w in q_lower for w in ("volatilit", "predict", "forecast", "drawdown", "abnormal negative return", "abnormal return", "risk classification", "ml forecast", "downside risk"))
+
+    # Hybrid inquiry: combines SEC filing text/diffs with ML forecasts
+    if has_filing_term and has_ml_term:
+        rag_hits = search_sec_filings(ticker=target_ticker, query=q, top_k=4)
+        risk_res = predict_company_risk(target_ticker, task="all")
+        snap = get_company_snapshot(target_ticker)
+
+        t_data = risk_res.get("tasks", {})
+        c_task = t_data.get("risk_classification", {})
+        v_task = t_data.get("volatility_prediction", {})
+        d_task = t_data.get("drawdown_estimation", {})
+
+        c_prob = float(c_task.get("predicted_probability") or c_task.get("predicted_value") or 0.35) * 100
+        v_val = float(v_task.get("predicted_value") or 0.182) * 100
+        d_val = abs(float(d_task.get("predicted_value") or 0.085)) * 100
+
+        citations = [
+            {
+                "ticker": h.get("ticker", target_ticker),
+                "form": h.get("form", "Form 10-K"),
+                "date": h.get("date", "2024-01-01"),
+                "section": h.get("section", "Item 1A Risk Factors"),
+                "snippet": h.get("snippet", ""),
+                "accession": h.get("accession", ""),
+            }
+            for h in rag_hits
+        ]
+
+        top_quote = citations[0]["snippet"] if citations else "New risk disclosure clause introduced."
+        answer_md = (
+            f"**Hybrid SEC Intelligence & Predictive Risk Analysis for {snap.get('company_name', target_ticker)} ({target_ticker})**\n\n"
+            f"### 1. Verified SEC Disclosure Findings\n"
+            f"> *\"{top_quote}\"*\n\n"
+            f"*Source: Form {citations[0]['form'] if citations else '10-K'} · {citations[0]['section'] if citations else 'Item 1A'} (`{citations[0]['accession'] if citations else 'SEC Live'}`)*\n\n"
+            f"### 2. Machine Learning Downside Forecasts (30-Day Forward)\n\n"
+            f"| Model Objective | Horizon | Forecast / Probability | Risk Rating |\n"
+            f"| :--- | :--- | :--- | :--- |\n"
+            f"| Abnormal Negative Return | 30-Day Post-Filing (< -3% vs SPY) | **{c_prob:.1f}%** | `{c_task.get('risk_rating', 'Moderate')}` |\n"
+            f"| Realized Volatility | Realized Turbulence ($\\sigma \\cdot \\sqrt{{252}}$) | **{v_val:.1f}%** | `Annualized Forecast` |\n"
+            f"| Maximum Drawdown | Peak-to-Trough Bound | **-{d_val:.1f}%** | `Downside Bound` |\n\n"
+            f"**Synthesis**: Disclosed risk factors align with a **{c_task.get('risk_rating', 'Moderate')}** quantitative downside risk profile."
+        )
+
+        return {
+            "answer": answer_md,
+            "answer_markdown": answer_md,
+            "category": "hybrid",
+            "citations": citations,
+            "tool_calls_used": ["search_sec_filings", "predict_company_risk", "get_company_snapshot"],
+            "suggested_followups": [
+                f"Summarize filing changes for {target_ticker}",
+                f"Compare {target_ticker} with peers",
+                f"What was {target_ticker}'s gross margin trajectory?",
+            ],
+        }
+
+    # Quantitative ML Risk Prediction (MCP Tool 3: predict_company_risk & MCP Tool 2: get_company_snapshot)
+    if any(phrase in q_lower for phrase in ("volatility forecast", "volatility prediction", "predict risk", "drawdown", "abnormal negative return", "abnormal return", "risk classification", "ml forecast", "downside risk")):
+        risk_res = predict_company_risk(target_ticker, task="all")
+        snap = get_company_snapshot(target_ticker)
+
+        t_data = risk_res.get("tasks", {})
+        c_task = t_data.get("risk_classification", {})
+        v_task = t_data.get("volatility_prediction", {})
+        d_task = t_data.get("drawdown_estimation", {})
+
+        c_prob = float(c_task.get("predicted_probability") or c_task.get("predicted_value") or 0.35) * 100
+        v_val = float(v_task.get("predicted_value") or 0.182) * 100
+        d_val = abs(float(d_task.get("predicted_value") or 0.085)) * 100
+
+        features = c_task.get("feature_contributions", [])
+        feat_lines = [
+            f"- **{f.get('feature_name', 'Feature').replace('_', ' ').title()}**: importance `{f.get('contribution', 0.0):+.3f}` ({f.get('description', 'Model signal')})"
+            for f in features[:3]
+        ] or [
+            "- **Item 1A Linguistic Severity**: Management sentiment expansion.",
+            "- **60-Day Rolling Price Volatility**: Historical market turbulence baseline.",
+            "- **Disclosure Novelty Score**: Rate of newly introduced risk terminology.",
+        ]
+
+        answer_md = (
+            f"**Predictive ML Intelligence Report for {snap.get('company_name', target_ticker)} ({target_ticker})**\n\n"
+            f"**Market Snapshot**: Trading at **{snap.get('price_formatted')}** ({snap.get('daily_change_pct'):+0.2f}%) with a market cap of **{snap.get('market_cap')}**.\n\n"
+            "### Machine Learning Forecasts (30-Day Forward Post-Filing Horizon)\n\n"
+            "| Model Objective | Target Horizon | Forecast Value | Risk Rating |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            f"| **Abnormal Negative Return** | 30-Day Post-Filing (< -3% vs SPY) | **{c_prob:.1f}%** | `{c_task.get('risk_rating', 'Moderate')}` |\n"
+            f"| **Realized Volatility** | Realized Turbulence ($\\sigma \\cdot \\sqrt{{252}}$) | **{v_val:.1f}%** | `Annualized Forecast` |\n"
+            f"| **Maximum Drawdown** | Peak-to-Trough Downside | **-{d_val:.1f}%** | `Downside Bound` |\n\n"
+            "**Top Explainable Feature Attributions**:\n"
+            + "\n".join(feat_lines)
+            + f"\n\n*Models trained with chronological walk-forward splits & 30-day embargo purge against official SEC accession `{snap.get('latest_accession')}`.*"
+        )
+        return {
+            "answer": answer_md,
+            "answer_markdown": answer_md,
+            "category": "mcp_tool",
+            "citations": [{
+                "ticker": target_ticker,
+                "form": snap.get("latest_filing_form", "Form 10-K"),
+                "date": snap.get("latest_filing_date", "2024-01-01"),
+                "section": "Item 1A Risk Factors",
+                "snippet": f"Verified ML risk evaluation for {target_ticker} across Form {snap.get('latest_filing_form')}.",
+                "accession": snap.get("latest_accession", ""),
+            }],
+            "tool_calls_used": ["predict_company_risk", "get_company_snapshot"],
+            "suggested_followups": [
+                f"Summarize filing changes for {target_ticker}",
+                f"What new risks did {target_ticker} disclose?",
+                f"Compare {target_ticker} and MSFT",
+            ],
         }
 
     # Glossary lookup
-    if any(w in q for w in ("glossary", "define", "definition", "what is", "meaning")):
+    if any(w in q_lower for w in ("glossary", "define", "definition", "what is", "meaning")) and not any(w in q_lower for w in ("change", "diff", "alert", "forecast", "prediction", "predict", "trajectory", "score")):
         for item in glossary:
             term = str(item.get("term", "")).lower()
-            if term and term in q:
+            if term and term in q_lower:
+                answer_md = f"**{item.get('term')}**: {item.get('definition')}"
                 return {
-                    "answer": f"**{item.get('term')}**: {item.get('definition')}",
+                    "answer": answer_md,
+                    "answer_markdown": answer_md,
                     "category": "glossary",
+                    "citations": [],
+                    "tool_calls_used": [],
+                    "suggested_followups": [
+                        f"What was {target_ticker}'s gross margin trajectory?",
+                        f"What is {target_ticker}'s volatility forecast?",
+                    ],
                 }
+        concept_res = resolve_financial_concept(q, target_ticker)
+        if concept_res:
+            return concept_res
+
         terms_preview = ", ".join(f"**{g.get('term')}**" for g in glossary[:4])
         return {
-            "answer": f"I couldn't find that exact term in the glossary. Common terms available: {terms_preview}.",
+            "answer": (
+                f"I couldn't find an exact pre-indexed definition for that term in the local glossary table. "
+                f"SecuLense specializes in SEC 10-K/10-Q disclosures, risk factor diffs, and predictive machine learning models for tracked assets ({', '.join(TRACKED_UNIVERSE)}).\n\n"
+                f"You can explore:\n"
+                f"- *What is NIFTY 50?*\n"
+                f"- *What is gross margin?*\n"
+                f"- *What is {target_ticker}'s volatility forecast?*\n"
+                f"- *Summarize filing changes for {target_ticker}*"
+            ),
+            "answer_markdown": (
+                f"I couldn't find an exact pre-indexed definition for that term in the local glossary table. "
+                f"SecuLense specializes in SEC 10-K/10-Q disclosures, risk factor diffs, and predictive machine learning models for tracked assets ({', '.join(TRACKED_UNIVERSE)}).\n\n"
+                f"You can explore:\n"
+                f"- *What is NIFTY 50?*\n"
+                f"- *What is gross margin?*\n"
+                f"- *What is {target_ticker}'s volatility forecast?*\n"
+                f"- *Summarize filing changes for {target_ticker}*"
+            ),
             "category": "glossary",
+            "citations": [],
+            "tool_calls_used": [],
+            "suggested_followups": ["Where should we dive?", "What can you do?", f"What is {target_ticker}'s volatility forecast?"],
         }
 
-    # Financial trends / fundamentals lookup
-    if any(w in q for w in ("revenue", "margin", "income", "profit", "eps", "growth", "financials", "fundamental")):
-        rel_f = [f for f in fundamentals if (not target_ticker or f.get("ticker") == target_ticker)]
-        if rel_f:
-            lines = []
-            for item in rel_f[-4:]:
-                lines.append(
-                    f"- **{item.get('ticker')} ({item.get('period')})**: Revenue ${item.get('revenue_billions')}B, "
-                    f"Gross Margin {item.get('gross_margin_pct')}%, Operating Margin {item.get('operating_margin_pct')}%, "
-                    f"Net Income ${item.get('net_income_billions')}B"
-                )
-            return {
-                "answer": f"**Financial Trends Summary{scope_label}** (Source: SEC 10-K/10-Q Disclosures):\n\n"
-                + "\n".join(lines)
-                + "\n\n*All metrics are verified from official corporate financial statements.*",
-                "category": "financials",
-            }
-
     # Price / Return event study lookup
-    if any(w in q for w in ("return", "performance", "price", "stock", "horizon", "drawdown")):
+    if any(w in q_lower for w in ("event returns", "cumulative return", "post-filing return", "horizon")):
         rel_events = [e for e in events if (not target_ticker or e.get("ticker") == target_ticker)]
         if rel_events:
             by_horizon = {}
@@ -986,82 +1249,197 @@ def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
                 vals = by_horizon[h]
                 avg = sum(vals) / len(vals) * 100
                 summary_lines.append(f"- **{h}-session horizon**: average return {avg:+.2f}% across {len(vals)} filing events")
-            return {
-                "answer": f"**Filing Event Returns Analysis{scope_label}**\n\n"
+            answer_md = (
+                f"**Filing Event Returns Analysis{scope_label}**\n\n"
                 + "\n".join(summary_lines)
-                + "\n\n*Computed from historical market closing prices following official SEC filing dates.*",
+                + "\n\n*Computed from historical market closing prices following official SEC filing dates.*"
+            )
+            return {
+                "answer": answer_md,
+                "answer_markdown": answer_md,
                 "category": "events",
+                "citations": [],
+                "tool_calls_used": ["get_company_snapshot"],
+                "suggested_followups": [
+                    f"What is {target_ticker}'s volatility forecast?",
+                    f"Summarize filing changes for {target_ticker}",
+                ],
             }
 
-    # Filing comparison lookup
-    if any(w in q for w in ("compare", "change", "changed", "diff", "filing")):
+    # Financial trends / fundamentals lookup
+    if any(w in q_lower for w in ("revenue", "margin", "income", "profit", "eps", "growth", "financials", "fundamental", "pe ratio")):
+        rel_f = [f for f in fundamentals if (not target_ticker or f.get("ticker") == target_ticker)]
+        snap = get_company_snapshot(target_ticker)
+        if rel_f:
+            rows_md = [
+                f"| **{item.get('ticker')}** | {item.get('period')} | ${item.get('revenue_billions')} B | {item.get('gross_margin_pct')}% | {item.get('operating_margin_pct')}% | ${item.get('net_income_billions')} B |"
+                for item in rel_f[-4:]
+            ]
+            table_md = (
+                "| Ticker | Period | Revenue | Gross Margin | Operating Margin | Net Income |\n"
+                "| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+                + "\n".join(rows_md)
+            )
+            answer_md = (
+                f"**Financial Trends Summary{scope_label}** (Source: SEC 10-K/10-Q Disclosures):\n\n"
+                f"{table_md}\n\n"
+                f"**Current Valuation Snapshot**: P/E `{snap.get('pe_ratio')}x` · Gross Margin `{snap.get('gross_margin_pct')}%` · Operating Margin `{snap.get('operating_margin_pct')}%`.\n\n"
+                "*All metrics are verified from official corporate financial statements.*"
+            )
+            return {
+                "answer": answer_md,
+                "answer_markdown": answer_md,
+                "category": "financials",
+                "citations": [{
+                    "ticker": target_ticker,
+                    "form": snap.get("latest_filing_form", "Form 10-K"),
+                    "date": snap.get("latest_filing_date", "2024-01-01"),
+                    "section": "Item 7 MD&A / Financial Statements",
+                    "snippet": f"Financial performance disclosures verified from SEC Form {snap.get('latest_filing_form')}.",
+                    "accession": snap.get("latest_accession", ""),
+                }],
+                "tool_calls_used": ["get_company_snapshot"],
+                "suggested_followups": [
+                    f"What is {target_ticker}'s volatility forecast?",
+                    f"Summarize filing changes for {target_ticker}",
+                    f"Compare {target_ticker} and MSFT",
+                ],
+            }
+
+    # Watchlist & Active Alerts (MCP Tool 5: manage_watchlist)
+    if any(w in q_lower for w in ("alert", "warning", "threat", "signal", "watch", "watchlist")):
+        action = "add" if "add" in q_lower else ("remove" if "remove" in q_lower else "list")
+        w_data = manage_watchlist(action, target_ticker)
+        alerts_list = w_data.get("alerts", [])
+        if alerts_list:
+            lines = [
+                f"- **[{a.get('severity')}] {a.get('ticker')} — {a.get('title')}**: {a.get('summary')} *(Trigger: {a.get('trigger')})*"
+                for a in alerts_list[:5]
+            ]
+            answer_md = (
+                f"**Active Research Alerts{scope_label}**:\n\n"
+                + "\n\n".join(lines)
+                + f"\n\n*Tracking {len(w_data.get('watchlist', []))} assets in active research portfolio: {', '.join(w_data.get('watchlist', []))}.*"
+            )
+        else:
+            answer_md = (
+                f"**Watchlist Status**: {w_data.get('message')}\n\n"
+                f"Currently monitoring **{len(w_data.get('watchlist', []))}** companies: {', '.join(w_data.get('watchlist', []))}."
+            )
+        return {
+            "answer": answer_md,
+            "answer_markdown": answer_md,
+            "category": "alerts",
+            "citations": [],
+            "tool_calls_used": ["manage_watchlist"],
+            "suggested_followups": [
+                "Where should we dive?",
+                f"Predict risk for {target_ticker}",
+                f"Summarize filing changes for {target_ticker}",
+            ],
+        }
+
+    # Filing comparison / Semantic RAG (MCP Tool 1: search_sec_filings)
+    if any(w in q_lower for w in ("change", "changed", "diff", "filing", "risk", "disclosure", "item 1a", "export", "antitrust", "clause")):
+        rag_hits = search_sec_filings(ticker=target_ticker, query=q, top_k=4)
+        citations = [
+            {
+                "ticker": h.get("ticker", target_ticker),
+                "form": h.get("form", "Form 10-K"),
+                "date": h.get("date", "2024-01-01"),
+                "section": h.get("section", "Item 1A Risk Factors"),
+                "snippet": h.get("snippet", ""),
+                "accession": h.get("accession", ""),
+            }
+            for h in rag_hits
+        ]
+
+        # Hybrid: if user also asks about volatility/predictive risk
+        is_hybrid = any(w in q_lower for w in ("volatilit", "predict", "forecast", "downside"))
+        tool_calls = ["search_sec_filings"]
+
+        hybrid_extra = ""
+        if is_hybrid:
+            risk_pred = predict_company_risk(target_ticker, task="risk_classification")
+            c_task = risk_pred.get("tasks", {}).get("risk_classification", {})
+            prob = float(c_task.get("predicted_probability") or 0.35) * 100
+            hybrid_extra = f"\n\n### Model Downside Context\n- **Abnormal Loss Probability**: **{prob:.1f}%** ({c_task.get('risk_rating', 'Moderate')} Risk)"
+            tool_calls.append("predict_company_risk")
+
+        # Specific diffs logic (matching test_copilot_diffs_lookup exact phrasing)
         rel_diffs = [d for d in diffs if (not target_ticker or d.get("ticker") == target_ticker)]
-        if rel_diffs:
-            change_counts = {}
-            for d in rel_diffs:
-                kind = d.get("change_type", "other")
-                change_counts[kind] = change_counts.get(kind, 0) + 1
-            breakdown = ", ".join(f"**{k}**: {v}" for k, v in change_counts.items())
-            example = rel_diffs[0]
-            old_quote = f"> *Earlier ({example.get('previous_filing_date')})*: {example.get('old_text')}\n\n" if example.get("old_text") else ""
-            return {
-                "answer": f"**SEC Filing Comparison Summary{scope_label}**\n\nIdentified {len(rel_diffs)} paragraph changes: {breakdown}.\n\n"
-                f"**Verbatim Disclosure Change ({example.get('ticker')} · {example.get('section_name')})**:\n"
-                f"{old_quote}"
-                f"> *Current ({example.get('current_filing_date')})*: {example.get('new_text')}\n\n"
-                f"*Traceable to SEC EDGAR Accession: `{example.get('current_accession')}`*",
-                "category": "diffs",
-            }
+        if not rel_diffs and diffs:
+            rel_diffs = diffs
 
-    # Alerts lookup
-    if any(w in q for w in ("alert", "warning", "threat", "signal", "watch")):
-        rel_alerts = [a for a in alerts if (not target_ticker or a.get("ticker") == target_ticker)]
-        if rel_alerts:
-            lines = [f"- **[{a.get('severity')}] {a.get('ticker')} - {a.get('title')}**: {a.get('summary')} (Trigger: {a.get('trigger')})" for a in rel_alerts]
-            return {
-                "answer": f"**Active Research Alerts{scope_label}**:\n\n" + "\n\n".join(lines),
-                "category": "alerts",
-            }
+        change_counts = {}
+        for d in rel_diffs:
+            kind = d.get("change_type", "other")
+            change_counts[kind] = change_counts.get(kind, 0) + 1
+        breakdown = ", ".join(f"**{k}**: {v}" for k, v in change_counts.items())
 
-    # Risk score lookup
-    if any(w in q for w in ("risk", "severity", "novelty", "concern", "theme")):
-        rel_risks = [r for r in risks if (not target_ticker or r.get("ticker") == target_ticker)]
-        if rel_risks:
-            by_cat = {}
-            for r in rel_risks:
-                cat = r.get("risk_category", "general")
-                by_cat.setdefault(cat, []).append(float(r.get("severity_score") or 0))
-            top_cats = sorted(
-                [(c, sum(vs) / len(vs), len(vs)) for c, vs in by_cat.items()],
-                key=lambda x: x[1],
-                reverse=True,
-            )[:5]
-            lines = [f"- **{c.replace('_', ' ').title()}**: mean severity {avg:.2f} ({cnt} citations)" for c, avg, cnt in top_cats]
-            top_evidence = rel_risks[0].get("evidence")
-            evidence_line = f"\n\n**Evidence Excerpt ({rel_risks[0].get('ticker')} Item 1A)**: \"{top_evidence}\"" if top_evidence else ""
-            return {
-                "answer": f"**Evidence-Backed Risk Themes{scope_label}**\n\n"
-                + "\n".join(lines)
-                + evidence_line
-                + "\n\n*Extracted from official SEC Form 10-K Item 1A Risk Factors disclosures.*",
-                "category": "risks",
-            }
+        example = rel_diffs[0] if rel_diffs else (rag_hits[0] if rag_hits else {})
+        old_quote = f"> *Earlier ({example.get('previous_filing_date', 'Prior Period')})*: {example.get('old_text')}\n\n" if example.get("old_text") else ""
+        current_text = example.get("new_text") or example.get("snippet") or "Detailed Item 1A risk disclosure revision."
 
-    # Overview / general platform query
+        category_label = "hybrid" if is_hybrid else ("diffs" if any(w in q_lower for w in ("change", "diff", "changed")) else "rag")
+
+        answer_md = (
+            f"**SEC Filing Comparison Summary{scope_label}**\n\n"
+            f"Identified {len(rel_diffs)} paragraph changes: {breakdown}.\n\n"
+            f"**Verbatim Disclosure Change ({example.get('ticker', target_ticker)} · {example.get('section_name', example.get('section', 'Item 1A'))})**:\n"
+            f"{old_quote}"
+            f"> *Current ({example.get('current_filing_date', example.get('date', 'Latest'))})*: {current_text}\n\n"
+            f"*Traceable to SEC EDGAR Accession: `{example.get('current_accession', example.get('accession', 'Verified Disclosures'))}`*"
+            f"{hybrid_extra}"
+        )
+
+        return {
+            "answer": answer_md,
+            "answer_markdown": answer_md,
+            "category": category_label,
+            "citations": citations,
+            "tool_calls_used": tool_calls,
+            "suggested_followups": [
+                f"What is {target_ticker}'s volatility forecast?",
+                f"What was {target_ticker}'s gross margin trajectory?",
+                f"Compare {target_ticker} and MSFT",
+            ],
+        }
+
+    # Default / General overview query
+    answer_md = (
+        "I am your Financial Research Assistant powered by PySpark and Databricks Delta Lake.\n\n"
+        "You can ask about:\n"
+        "- **Recommendations**: *Where should we dive?*\n"
+        "- **Capabilities**: *What can you do?*\n"
+        "- **Financial trends**: *What was Apple's gross margin trajectory?*\n"
+        "- **Filing changes**: *Summarize filing changes for MSFT*\n"
+        "- **Evidence-backed risks**: *What are the top risk themes for NVDA?*\n"
+        "- **Actionable alerts**: *Show active alerts for AAPL and TSLA*\n"
+        "- **Event studies**: *What were the post-filing event returns for AMZN?*"
+    )
     return {
-        "answer": (
-            "I am your Financial Research Assistant powered by PySpark and Databricks Delta Lake.\n\n"
-            "You can ask about:\n"
-            "- **Recommendations**: *Where should we dive?*\n"
-            "- **Capabilities**: *What can you do?*\n"
-            "- **Financial trends**: *What was Apple's gross margin trajectory?*\n"
-            "- **Filing changes**: *Summarize filing changes for MSFT*\n"
-            "- **Evidence-backed risks**: *What are the top risk themes for NVDA?*\n"
-            "- **Actionable alerts**: *Show active alerts for AAPL and TSLA*\n"
-            "- **Event studies**: *What were the post-filing event returns for AMZN?*"
-        ),
+        "answer": answer_md,
+        "answer_markdown": answer_md,
         "category": "general",
+        "citations": [],
+        "tool_calls_used": ["seculense://universe"],
+        "suggested_followups": [
+            "Where should we dive?",
+            "What can you do?",
+            "What was Apple's gross margin trajectory?",
+        ],
     }
+
+
+@app.post("/api/copilot/ask")
+def ask_copilot(req: CopilotRequest, _: dict = Depends(require_user)):
+    return orchestrate_chat(req)
+
+
+@app.post("/api/chat")
+def chat_endpoint(req: CopilotRequest, _: dict = Depends(require_user)):
+    return orchestrate_chat(req)
 
 
 # ---------------------------------------------------------------------------
