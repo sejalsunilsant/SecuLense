@@ -487,6 +487,7 @@ function MarkdownMessage({ content, onPromptClick }) {
   const lines = String(content).split('\n');
   const blocks = [];
   let currentList = null;
+  let currentTable = null;
 
   function flushList() {
     if (currentList) {
@@ -495,14 +496,53 @@ function MarkdownMessage({ content, onPromptClick }) {
     }
   }
 
+  function flushTable() {
+    if (currentTable) {
+      blocks.push(currentTable);
+      currentTable = null;
+    }
+  }
+
+  function flushAll() {
+    flushList();
+    flushTable();
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
     if (!trimmed) {
-      flushList();
+      flushAll();
       continue;
     }
+
+    // Markdown Table row: | col1 | col2 |
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length > 2) {
+      flushList();
+      const cells = trimmed
+        .slice(1, -1)
+        .split('|')
+        .map((c) => c.trim());
+
+      const isSeparator = cells.every((c) => /^:?-+:?$/.test(c));
+      if (isSeparator) {
+        if (currentTable && !currentTable.delimiterSeen) {
+          currentTable.delimiterSeen = true;
+        }
+        continue;
+      }
+
+      if (!currentTable) {
+        currentTable = { type: 'table', headers: cells, rows: [], delimiterSeen: false };
+      } else {
+        currentTable.rows.push(cells);
+      }
+      continue;
+    }
+
+    // Non-table line ends any active table
+    flushTable();
 
     const bulletMatch = trimmed.match(/^[-*]\s+(.*)$/);
     if (bulletMatch) {
@@ -542,11 +582,37 @@ function MarkdownMessage({ content, onPromptClick }) {
 
     blocks.push({ type: 'p', text: trimmed });
   }
-  flushList();
+  flushAll();
 
   return (
     <div className="copilot-markdown-content">
       {blocks.map((block, idx) => {
+        if (block.type === 'table') {
+          return (
+            <div key={idx} className="copilot-table-wrap">
+              <table className="copilot-table">
+                {block.headers && block.headers.length > 0 && (
+                  <thead>
+                    <tr>
+                      {block.headers.map((h, hIdx) => (
+                        <th key={hIdx}>{renderInline(h, onPromptClick)}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                )}
+                <tbody>
+                  {block.rows.map((row, rIdx) => (
+                    <tr key={rIdx}>
+                      {row.map((cell, cIdx) => (
+                        <td key={cIdx}>{renderInline(cell, onPromptClick)}</td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
         if (block.type === 'ul') {
           return (
             <ul key={idx} className="copilot-list">
@@ -607,11 +673,11 @@ function CopilotDrawer({
   copilotBusy,
   onAsk,
   onClear,
+  onSelectCompany,
 }) {
   const chatEndRef = useRef(null);
   const inputRef = useRef(null);
-  const prompts = getContextPrompts(page, ticker);
-  const activeIcon = PAGE_ICONS[page] || '✦';
+  const activeIcon = PAGE_ICONS[page] || '🗯️';
   const tickerLabel = ticker === 'All companies' ? 'All Portfolio' : ticker;
 
   useEffect(() => {
@@ -631,7 +697,7 @@ function CopilotDrawer({
       <aside className={`copilot-drawer ${open ? 'open' : ''}`} aria-label="Secu AI Drawer">
         <div className="copilot-drawer-head">
           <div className="copilot-brand-wrap">
-            <div className="copilot-icon-badge">✦</div>
+            <div className="copilot-icon-badge"></div>
             <div className="copilot-title-box">
               <b>Secu AI</b>
               <small>Evidence-backed SEC &amp; ML research intelligence</small>
@@ -669,25 +735,11 @@ function CopilotDrawer({
           <span style={{ color: '#688596', fontSize: '9px' }}>Ctrl + /</span>
         </div>
 
-        <div className="copilot-prompts-bar">
-          {prompts.map((p, idx) => (
-            <button
-              key={idx}
-              type="button"
-              className="copilot-prompt-chip"
-              onClick={() => onAsk(p)}
-            >
-              <span>💡</span>
-              <span>{p}</span>
-            </button>
-          ))}
-        </div>
-
         <div className="copilot-chat-body">
           {!messages.length && (
             <div className="copilot-welcome-card">
               <h3>
-                <span>✦</span>
+                <span></span>
                 <span>Welcome to Secu AI</span>
               </h3>
               <p>
@@ -767,13 +819,79 @@ function CopilotDrawer({
                   </>
                 )}
               </div>
+
+              {/* Tools Used indicator bar */}
+              {m.sender === 'copilot' && m.tool_calls_used && m.tool_calls_used.length > 0 && (
+                <div className="copilot-tools-used-bar">
+                  <span className="copilot-tools-label">Tools:</span>
+                  {m.tool_calls_used.map((tool, tIdx) => (
+                    <span key={tIdx} className="copilot-tool-pill">
+                      {tool.includes('search') ? '🔍' : tool.includes('predict') ? '⚡' : tool.includes('compare') ? '⚖️' : tool.includes('snapshot') ? '📊' : '🛠️'} {tool}
+                    </span>
+                  ))}
+                </div>
+              )}
+
               <div className="copilot-msg-bubble">
                 {m.sender === 'copilot' ? (
-                  <MarkdownMessage content={m.text} onPromptClick={onAsk} />
+                  <MarkdownMessage content={m.answer_markdown || m.text} onPromptClick={onAsk} />
                 ) : (
                   <div style={{ whiteSpace: 'pre-wrap' }}>{m.text}</div>
                 )}
               </div>
+
+              {/* Verified Source Citations badges */}
+              {m.sender === 'copilot' && m.citations && m.citations.length > 0 && (
+                <div className="copilot-citations-wrap">
+                  <div className="copilot-citations-title">
+                    <span>📄</span> Verified Source Citations ({m.citations.length})
+                  </div>
+                  <div className="copilot-citations-list">
+                    {m.citations.map((c, cIdx) => (
+                      <button
+                        key={cIdx}
+                        type="button"
+                        className="copilot-citation-badge"
+                        onClick={() => {
+                          if (c.ticker && onSelectCompany) {
+                            const targetSection = (c.section || '').toLowerCase().includes('diff') ? 'diffs' : 'risks';
+                            onSelectCompany(c.ticker, targetSection);
+                          }
+                        }}
+                        title={`Jump to ${c.ticker || ''} ${c.form || ''} ${c.section || ''} disclosure`}
+                      >
+                        <span className="citation-icon">🔗</span>
+                        <span className="citation-text">
+                          <b>{c.ticker}</b> · {c.form || 'SEC Filing'} · {c.section || 'Item 1A'}
+                          {c.snippet ? `: "${c.snippet.slice(0, 70)}..."` : ''}
+                        </span>
+                        {c.date && <span className="citation-date">{c.date}</span>}
+                        <span className="citation-arrow">↗</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* 1-Click Followup Prompt Chips */}
+              {m.sender === 'copilot' && m.suggested_followups && m.suggested_followups.length > 0 && (
+                <div className="copilot-followups-wrap">
+                  <div className="copilot-followups-label">Suggested Follow-ups:</div>
+                  <div className="copilot-followups-list">
+                    {m.suggested_followups.map((f, fIdx) => (
+                      <button
+                        key={fIdx}
+                        type="button"
+                        className="copilot-followup-chip"
+                        onClick={() => onAsk(f)}
+                      >
+                        <span>💡</span>
+                        <span>{f}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           ))}
 
@@ -1084,14 +1202,18 @@ function App() {
     setCopilotBusy(true);
     if (!copilotOpen) setCopilotOpen(true);
     try {
+      const activeTk = ticker === 'All companies' ? 'AAPL' : ticker;
       const res = await fetch('/api/copilot/ask', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           question: text.trim(),
-          ticker: ticker === 'All companies' ? null : ticker,
+          ticker: activeTk,
+          activeTicker: activeTk,
+          activeSection: lenseSubSection || 'overview',
+          watchlist: watchlist,
           page,
-          context: { page, ticker },
+          context: { page, ticker: activeTk, activeSection: lenseSubSection, watchlist },
         }),
       });
       const body = await res.json();
@@ -1099,8 +1221,12 @@ function App() {
         ...prev,
         {
           sender: 'copilot',
-          text: body.answer,
+          text: body.answer_markdown || body.answer,
+          answer_markdown: body.answer_markdown || body.answer,
           category: body.category,
+          citations: body.citations || [],
+          tool_calls_used: body.tool_calls_used || [],
+          suggested_followups: body.suggested_followups || [],
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -1109,8 +1235,11 @@ function App() {
         ...prev,
         {
           sender: 'copilot',
-          text: 'Could not contact the research copilot. Please verify the backend is running.',
+          text: 'Could not contact Secu AI. Please verify the backend is running.',
           category: 'error',
+          citations: [],
+          tool_calls_used: [],
+          suggested_followups: [],
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -1346,6 +1475,7 @@ function App() {
         copilotBusy={copilotBusy}
         onAsk={handleAskCopilot}
         onClear={() => setMessages([])}
+        onSelectCompany={handleSelectCompany}
       />
 
       <button
@@ -1355,8 +1485,8 @@ function App() {
         title="Toggle Secu AI (Ctrl + /)"
         aria-label="Toggle Secu AI"
       >
-        <span className="trigger-icon">{copilotOpen ? '✕' : '✦'}</span>
-        <span className="trigger-label">{copilotOpen ? 'Close Secu AI' : '✦ Secu AI'}</span>
+        <span className="trigger-icon">{copilotOpen ? '✕' : ''}</span>
+        <span className="trigger-label">{copilotOpen ? 'Close Secu AI' : ' Secu AI'}</span>
         {!copilotOpen && <span className="trigger-dot" />}
       </button>
     </div>
@@ -2499,7 +2629,7 @@ function ModelIntelligenceView({ companies, activeTicker }) {
     fetch('/api/models/monitoring')
       .then((r) => r.json())
       .then((d) => setMonitoring(d))
-      .catch(() => {});
+      .catch(() => { });
   }, []);
 
   async function handlePredict(customTicker = selTicker, customTask = task) {
@@ -2651,15 +2781,15 @@ function ModelIntelligenceView({ companies, activeTicker }) {
                 {prediction.task_type === 'classification'
                   ? `${(prediction.predicted_value * 100).toFixed(1)}%`
                   : prediction.task === 'volatility_prediction'
-                  ? `${(prediction.predicted_value * 100).toFixed(1)}%`
-                  : `${(Math.abs(prediction.predicted_value) * 100).toFixed(1)}%`}
+                    ? `${(prediction.predicted_value * 100).toFixed(1)}%`
+                    : `${(Math.abs(prediction.predicted_value) * 100).toFixed(1)}%`}
               </div>
               <span style={{ display: 'block', color: '#8aa1af', fontSize: '12px', marginTop: '4px' }}>
                 {prediction.task_type === 'classification'
                   ? 'Probability of 30-Day Negative Abnormal Drop (< -3% vs SPY)'
                   : prediction.task === 'volatility_prediction'
-                  ? 'Forecasted 30-Day Realized Annualized Volatility'
-                  : 'Forecasted 30-Day Maximum Peak-to-Trough Drawdown'}
+                    ? 'Forecasted 30-Day Realized Annualized Volatility'
+                    : 'Forecasted 30-Day Maximum Peak-to-Trough Drawdown'}
               </span>
             </div>
 
