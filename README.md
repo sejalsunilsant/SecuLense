@@ -76,57 +76,7 @@ The platform provides 10 purpose-built research workspaces:
 | **Data Provenance** | Databricks Delta Lake Medallion architecture audit dashboard, data freshness indicators, source verification, and raw CSV downloads. |
 | **Ask Secu** | Deterministic financial research assistant citing exact SEC filings, financial margins, and risk disclosures. |
 
----
 
-## Quick Start
-
-### 1. Prerequisites
-- Python 3.10+ (3.11 or 3.12 recommended)
-- Node.js 18+
-
-### 2. Installation & Setup
-
-```powershell
-# 1. Activate Python virtual environment
-.\.venv\Scripts\Activate.ps1
-
-# 2. Ingest Medallion Lakehouse tables (Bronze -> Silver -> Gold)
-python -m secu_lense.cli demo
-
-# 3. Build React frontend production assets
-npm --prefix frontend run build
-```
-
----
-
-## Running the Platform
-
-### Standalone / Production Mode (Single Port: http://127.0.0.1:8000)
-Serves both the FastAPI backend and compiled React single-page application:
-
-```powershell
-python run.py
-```
-
-### Development Mode (Hot Reload)
-Starts the FastAPI API on `http://127.0.0.1:8000` and Vite dev server on `http://127.0.0.1:5173`:
-
-```powershell
-python run.py --dev
-```
-
----
-
-## Testing & Quality Assurance
-
-Run the comprehensive unit test suite:
-
-```powershell
-python -m unittest discover tests
-```
-
-Tests verify:
-1. `tests/test_lakehouse.py`: Medallion architecture execution, master data integrity, event returns calculation, and peer comparisons.
 2. `tests/test_api.py`: FastAPI endpoints for health, auth, datasets, fundamentals, comparisons, alerts, freshness, and copilot queries.
 3. `tests/test_local_auth.py`: PBKDF2 hashing (310,000 rounds), session tokens, and access control.
 4. `tests/test_dataset_loader.py`: Temporal event return joins and dataset bundle validation.
