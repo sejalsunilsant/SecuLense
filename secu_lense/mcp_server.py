@@ -306,26 +306,31 @@ def get_company_snapshot(ticker: str) -> dict:
     if mcap is not None:
         mcap_formatted = f"${float(mcap) / 1000:.2f} T" if float(mcap) >= 1000 else f"${float(mcap):.1f} B"
     else:
-        mcap_formatted = "$3.45 T"
+        mcap_formatted = "N/A"
+
+    gross_margin = cur_fund.get("gross_margin_pct")
+    op_margin = cur_fund.get("operating_margin_pct")
+    pe = cur_fund.get("pe_ratio") or company.get("pe_ratio")
 
     return {
         "ticker": clean_ticker,
         "company_name": company.get("company_name", clean_ticker),
-        "sector": company.get("sector", "Technology"),
-        "industry": company.get("industry", "Consumer Electronics"),
-        "exchange": company.get("exchange", "NASDAQ"),
-        "cik": company.get("cik", "0000320193"),
+        "sector": company.get("sector") or "Diversified",
+        "industry": company.get("industry") or "Equity",
+        "exchange": company.get("exchange") or "US Markets",
+        "cik": company.get("cik") or ("N/A (Non-SEC)" if not company.get("sec_applicable", True) else "N/A"),
         "current_price": close_val,
-        "price_formatted": f"${close_val:.2f}",
+        "price_formatted": f"${close_val:.2f}" if close_val > 0 else "N/A",
         "daily_change": round(chg, 2),
         "daily_change_pct": round(chg_pct, 2),
         "market_cap": mcap_formatted,
-        "pe_ratio": cur_fund.get("pe_ratio", 32.4),
-        "operating_margin_pct": cur_fund.get("operating_margin_pct", 31.25),
-        "gross_margin_pct": cur_fund.get("gross_margin_pct", 46.21),
-        "latest_filing_form": latest_filing.get("filing_type", "Form 10-K"),
-        "latest_filing_date": latest_filing.get("filing_date", "2024-01-01"),
-        "latest_accession": latest_filing.get("accession_number", "0000320193-24-000106"),
+        "pe_ratio": pe,
+        "operating_margin_pct": op_margin,
+        "gross_margin_pct": gross_margin,
+        "latest_filing_form": latest_filing.get("filing_type") or ("Exchange Disclosures" if not company.get("sec_applicable", True) else "N/A"),
+        "latest_filing_date": latest_filing.get("filing_date") or ("N/A"),
+        "latest_accession": latest_filing.get("accession_number") or ("N/A"),
+        "sec_applicable": company.get("sec_applicable", True),
     }
 
 
@@ -409,14 +414,18 @@ def compare_peers(tickers: list[str]) -> list[dict]:
         risk = predict_company_risk(t, task="risk_classification")
         risk_task = risk.get("tasks", {}).get("risk_classification", {})
 
+        pe_disp = f"{snap.get('pe_ratio')}x" if snap.get('pe_ratio') is not None else "N/A"
+        op_disp = f"{snap.get('operating_margin_pct')}%" if snap.get('operating_margin_pct') is not None else "N/A"
+        gross_disp = f"{snap.get('gross_margin_pct')}%" if snap.get('gross_margin_pct') is not None else "N/A"
+
         comparisons.append({
             "ticker": t,
             "company_name": snap.get("company_name"),
             "current_price": snap.get("price_formatted"),
             "market_cap": snap.get("market_cap"),
-            "pe_ratio": f"{snap.get('pe_ratio')}x",
-            "operating_margin": f"{snap.get('operating_margin_pct')}%",
-            "gross_margin": f"{snap.get('gross_margin_pct')}%",
+            "pe_ratio": pe_disp,
+            "operating_margin": op_disp,
+            "gross_margin": gross_disp,
             "risk_rating": risk_task.get("risk_rating", "Moderate"),
             "abnormal_loss_prob": f"{float(risk_task.get('predicted_probability') or 0.35) * 100:.1f}%",
         })

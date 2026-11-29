@@ -13,15 +13,17 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, HTTPException, Request as FastAPIRequest, Response, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request as FastAPIRequest, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
@@ -43,6 +45,8 @@ try:
 except ImportError:
     dotenv_values = None
 
+log = logging.getLogger("secu_lense.server")
+
 TABLES = (
     "companies",
     "filings",
@@ -63,6 +67,15 @@ login_attempts: dict[str, list[float]] = {}
 signup_attempts: dict[str, list[float]] = {}
 dataset_cache: tuple[float, dict] | None = None
 CACHE_TTL = 300  # 5 minutes in-memory cache
+
+# Dynamic ingestion locks and tracking
+GLOBAL_INGESTION_LOCK = threading.Lock()
+INGESTING_TICKERS: set[str] = set()
+INGESTION_STATUS: dict[str, dict[str, Any]] = {}
+
+def invalidate_dataset_cache() -> None:
+    global dataset_cache
+    dataset_cache = None
 
 # Default user watchlist
 user_watchlists: dict[int, list[str]] = {}
@@ -204,6 +217,11 @@ class CopilotRequest(BaseModel):
 class WatchlistToggleRequest(BaseModel):
     ticker: str
     action: str = "toggle"  # toggle, add, remove
+
+
+class CompanyIngestRequest(BaseModel):
+    ticker: str
+    force_refresh: bool = False
 
 
 class SparkSqlQueryRequest(BaseModel):
@@ -449,6 +467,154 @@ def toggle_watchlist(req: WatchlistToggleRequest, user: dict = Depends(require_u
 
     user_watchlists[user_id] = current
     return {"ok": True, "watchlist": current}
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Company Discovery & Data Fetching Endpoints
+# ---------------------------------------------------------------------------
+
+def background_ingest_company(ticker: str, force_refresh: bool = False) -> None:
+    from secu_lense.dynamic_fetcher import DynamicDataFetcher, CompanyResolver
+    from secu_lense.lakehouse import get_lakehouse_engine
+    import secu_lense.mcp_server as mcp_srv
+
+    clean_ticker = ticker.strip().upper()
+    try:
+        log.info("[Dynamic Ingestion] Starting background fetch for %s", clean_ticker)
+        resolver = CompanyResolver()
+        fetcher = DynamicDataFetcher(resolver=resolver)
+        data = fetcher.fetch_company_data(clean_ticker, force_refresh=force_refresh)
+
+        engine = get_lakehouse_engine()
+        merge_res = engine.merge_company_data(data)
+
+        # Invalidate in-memory caches
+        invalidate_dataset_cache()
+        load_all_datasets()
+
+        # Reset semantic RAG index so SecuAI MCP tools immediately pick up new filings/risks
+        try:
+            mcp_srv._qdrant_indexed = False
+        except Exception:
+            pass
+
+        with GLOBAL_INGESTION_LOCK:
+            INGESTION_STATUS[clean_ticker] = {
+                "status": "ready",
+                "ticker": clean_ticker,
+                "company_name": data.get("company", {}).get("company_name", clean_ticker),
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "duration_ms": merge_res.get("duration_ms", 0),
+                "sec_applicable": data.get("sec_applicable", False),
+                "tables": merge_res.get("tables", {}),
+            }
+        log.info("[Dynamic Ingestion] Successfully finished ingestion for %s", clean_ticker)
+    except Exception as exc:
+        log.exception("[Dynamic Ingestion] Failed background ingestion for %s: %s", clean_ticker, exc)
+        with GLOBAL_INGESTION_LOCK:
+            INGESTION_STATUS[clean_ticker] = {
+                "status": "error",
+                "ticker": clean_ticker,
+                "error": str(exc),
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            }
+    finally:
+        with GLOBAL_INGESTION_LOCK:
+            INGESTING_TICKERS.discard(clean_ticker)
+
+
+@app.get("/api/companies/search")
+def search_companies(query: str = "", limit: int = 10, _: dict = Depends(require_user)):
+    """Dynamic discovery: search across 10,000+ SEC public companies and global tickers."""
+    from secu_lense.dynamic_fetcher import CompanyResolver
+    resolver = CompanyResolver()
+    results = resolver.search(query=query, limit=limit)
+    return {
+        "query": query,
+        "count": len(results),
+        "companies": results,
+    }
+
+
+@app.post("/api/companies/ingest", status_code=status.HTTP_202_ACCEPTED)
+def ingest_company(
+    req: CompanyIngestRequest,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    _: dict = Depends(require_user)
+):
+    """Automatically ingest company filings, OHLCV, fundamentals, and news into Medallion Lakehouse.
+    
+    Includes per-ticker lock to prevent duplicate concurrent jobs or Parquet write conflicts.
+    """
+    clean_ticker = req.ticker.strip().upper()
+    if not clean_ticker:
+        raise HTTPException(status_code=400, detail="Ticker symbol cannot be empty.")
+
+    with GLOBAL_INGESTION_LOCK:
+        # 1. Guard against concurrent duplicate requests
+        if clean_ticker in INGESTING_TICKERS:
+            return {
+                "status": "ingesting",
+                "ticker": clean_ticker,
+                "message": f"Ingestion for {clean_ticker} is already in progress.",
+                "already_running": True,
+            }
+
+        # 2. Idempotency check: if already in Gold Lakehouse and fresh, return existing data
+        data = load_all_datasets()
+        existing_companies = {c.get("ticker"): c for c in data.get("companies", [])}
+        if clean_ticker in existing_companies and not req.force_refresh:
+            response.status_code = status.HTTP_200_OK
+            return {
+                "status": "ready",
+                "ticker": clean_ticker,
+                "company": existing_companies[clean_ticker],
+                "message": f"{clean_ticker} is already up to date in Gold Lakehouse.",
+                "cached": True,
+            }
+
+        # 3. Mark as currently ingesting with per-ticker guard
+        INGESTING_TICKERS.add(clean_ticker)
+        INGESTION_STATUS[clean_ticker] = {
+            "status": "ingesting",
+            "ticker": clean_ticker,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "progress": "Ingesting SEC EDGAR filings & market price series...",
+        }
+
+    # 4. Enqueue background task
+    background_tasks.add_task(background_ingest_company, clean_ticker, req.force_refresh)
+
+    return {
+        "status": "ingesting",
+        "ticker": clean_ticker,
+        "message": f"Background ingestion started for {clean_ticker}.",
+    }
+
+
+@app.get("/api/companies/status/{ticker}")
+def get_company_ingest_status(ticker: str, _: dict = Depends(require_user)):
+    """Check dynamic ingestion status for a company."""
+    clean_ticker = ticker.strip().upper()
+    with GLOBAL_INGESTION_LOCK:
+        if clean_ticker in INGESTION_STATUS:
+            return INGESTION_STATUS[clean_ticker]
+
+    data = load_all_datasets()
+    existing_companies = {c.get("ticker"): c for c in data.get("companies", [])}
+    if clean_ticker in existing_companies:
+        return {
+            "status": "ready",
+            "ticker": clean_ticker,
+            "company": existing_companies[clean_ticker],
+        }
+
+    return {
+        "status": "not_ingested",
+        "ticker": clean_ticker,
+        "message": f"{clean_ticker} has not been ingested yet.",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -809,10 +975,11 @@ from secu_lense.copilot import (
     build_out_of_domain_response,
     run_groq_agentic_loop,
     resolve_financial_concept,
+    lint_markdown_nested_lists,
 )
 
 
-def orchestrate_chat(req: CopilotRequest) -> dict:
+def _orchestrate_chat_inner(req: CopilotRequest) -> dict:
     q = req.question.strip()
     q_lower = q.lower()
     data = load_all_datasets()
@@ -1430,6 +1597,16 @@ def orchestrate_chat(req: CopilotRequest) -> dict:
             "What was Apple's gross margin trajectory?",
         ],
     }
+
+
+def orchestrate_chat(req: CopilotRequest) -> dict:
+    res = _orchestrate_chat_inner(req)
+    if isinstance(res, dict):
+        if "answer" in res and isinstance(res["answer"], str):
+            res["answer"] = lint_markdown_nested_lists(res["answer"])
+        if "answer_markdown" in res and isinstance(res["answer_markdown"], str):
+            res["answer_markdown"] = lint_markdown_nested_lists(res["answer_markdown"])
+    return res
 
 
 @app.post("/api/copilot/ask")

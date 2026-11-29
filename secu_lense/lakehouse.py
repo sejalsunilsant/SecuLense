@@ -991,6 +991,204 @@ class LakehouseEngine:
             "freshness": freshness_metadata,
         }
 
+    def merge_company_data(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Incrementally merges newly fetched company data into Gold Lakehouse tables."""
+        t0 = time.time()
+        company = data.get("company", {})
+        ticker = company.get("ticker")
+        if not ticker:
+            return {"status": "error", "message": "Missing ticker in payload"}
+
+        print(f"[Lakehouse Engine] Merging incremental datasets for {ticker} into Gold tables...")
+
+        # 1. Companies Table
+        df_companies = read_table(self.gold_dir / "companies.parquet")
+        if df_companies.empty:
+            df_companies = pd.DataFrame(COMPANIES_DATA)
+        mask = df_companies["ticker"] == ticker
+        df_comp_new = pd.DataFrame([company])
+        if mask.any():
+            for col in df_comp_new.columns:
+                df_companies.loc[mask, col] = df_comp_new.iloc[0][col]
+        else:
+            df_companies = pd.concat([df_companies, df_comp_new], ignore_index=True)
+        write_table(df_companies, self.gold_dir / "companies.parquet")
+
+        # 2. Filings Table
+        new_filings = data.get("filings", [])
+        df_filings = read_table(self.gold_dir / "filings.parquet")
+        if df_filings.empty:
+            df_filings = pd.DataFrame(FILINGS_DATA)
+        if new_filings:
+            df_f_new = pd.DataFrame(new_filings)
+            df_filings = pd.concat([df_filings, df_f_new], ignore_index=True).drop_duplicates(
+                subset=["ticker", "accession_number"], keep="last"
+            ).reset_index(drop=True)
+            write_table(df_filings, self.gold_dir / "filings.parquet")
+
+        # 3. Filing Diffs Table
+        new_diffs = data.get("filing_diffs", [])
+        df_diffs = read_table(self.gold_dir / "filing_diffs.parquet")
+        if df_diffs.empty:
+            df_diffs = pd.DataFrame(FILING_DIFFS_DATA)
+        if new_diffs:
+            df_d_new = pd.DataFrame(new_diffs)
+            df_diffs = pd.concat([df_diffs, df_d_new], ignore_index=True).drop_duplicates(
+                subset=["ticker", "filing_date", "baseline_date"], keep="last"
+            ).reset_index(drop=True)
+            write_table(df_diffs, self.gold_dir / "filing_diffs.parquet")
+
+        # 4. Daily Prices Table
+        new_prices = data.get("daily_prices", [])
+        df_prices = read_table(self.gold_dir / "daily_prices.parquet")
+        if df_prices.empty:
+            df_prices = pd.DataFrame(generate_market_price_series())
+        if new_prices:
+            df_p_new = pd.DataFrame(new_prices)
+            df_prices = pd.concat([df_prices, df_p_new], ignore_index=True).drop_duplicates(
+                subset=["ticker", "trade_date"], keep="last"
+            ).sort_values(["ticker", "trade_date"]).reset_index(drop=True)
+            write_table(df_prices, self.gold_dir / "daily_prices.parquet")
+
+        # 5. Fundamentals Table
+        new_funds = data.get("fundamentals", [])
+        df_fundamentals = read_table(self.gold_dir / "fundamentals.parquet")
+        if df_fundamentals.empty:
+            df_fundamentals = pd.DataFrame(FUNDAMENTALS_DATA)
+        if new_funds:
+            df_funds_new = pd.DataFrame(new_funds)
+            df_fundamentals = pd.concat([df_fundamentals, df_funds_new], ignore_index=True).drop_duplicates(
+                subset=["ticker", "period", "report_date"], keep="last"
+            ).reset_index(drop=True)
+            write_table(df_fundamentals, self.gold_dir / "fundamentals.parquet")
+
+        # 6. Risk Scores Table
+        new_risks = data.get("risk_scores", [])
+        df_risks = read_table(self.gold_dir / "risk_scores.parquet")
+        if df_risks.empty:
+            df_risks = pd.DataFrame(RISK_SCORES_DATA)
+        if new_risks:
+            df_r_new = pd.DataFrame(new_risks)
+            df_risks = pd.concat([df_risks, df_r_new], ignore_index=True).drop_duplicates(
+                subset=["ticker", "paragraph_id"], keep="last"
+            ).reset_index(drop=True)
+            write_table(df_risks, self.gold_dir / "risk_scores.parquet")
+
+        # 7. Event Returns Table (Recomputed or appended)
+        df_events = read_table(self.gold_dir / "event_returns.parquet")
+        if new_filings and new_prices:
+            try:
+                new_events = calculate_event_returns(new_filings, new_prices)
+                if new_events:
+                    df_ev_new = pd.DataFrame(new_events)
+                    df_events = pd.concat([df_events, df_ev_new], ignore_index=True).drop_duplicates(
+                        subset=["ticker", "accession_number", "horizon"], keep="last"
+                    ).reset_index(drop=True)
+                    write_table(df_events, self.gold_dir / "event_returns.parquet")
+            except Exception as ev_exc:
+                print(f"[Lakehouse Engine] Event return calculation notice: {ev_exc}")
+
+        # 8. Peer Comparisons
+        df_comps = read_table(self.gold_dir / "company_comparisons.parquet")
+        try:
+            t_comps = build_peer_comparisons(
+                [company],
+                df_fundamentals[df_fundamentals["ticker"] == ticker].to_dict("records"),
+                df_risks[df_risks["ticker"] == ticker].to_dict("records")
+            )
+            if t_comps:
+                df_t_comp = pd.DataFrame(t_comps)
+                df_comps = pd.concat([df_comps, df_t_comp], ignore_index=True).drop_duplicates(
+                    subset=["ticker"], keep="last"
+                ).reset_index(drop=True)
+                write_table(df_comps, self.gold_dir / "company_comparisons.parquet")
+        except Exception as comp_exc:
+            print(f"[Lakehouse Engine] Comparison assembly notice: {comp_exc}")
+
+        # 9. Watchlist Alerts
+        df_alerts = read_table(self.gold_dir / "watchlist_alerts.parquet")
+        for r in new_risks:
+            if float(r.get("severity_score", 0.0)) >= 0.80:
+                alt = {
+                    "id": f"ALT-{ticker}-{int(time.time())}",
+                    "ticker": ticker,
+                    "company_name": company.get("company_name", ticker),
+                    "alert_type": "Elevated Risk Disclosure",
+                    "severity": "High" if float(r.get("severity_score", 0.0)) >= 0.85 else "Medium",
+                    "date": r.get("filing_date", datetime.now(timezone.utc).strftime("%Y-%m-%d")),
+                    "title": f"{ticker} {r.get('risk_category', 'Market').replace('_', ' ').title()} Disclosure",
+                    "summary": r.get("evidence", f"Elevated severity detected in {ticker} disclosures."),
+                    "trigger": f"Risk severity score {r.get('severity_score')} in {r.get('risk_category')}.",
+                    "source_filing": r.get("accession_number", "N/A"),
+                    "impact_horizon": "Medium-term",
+                    "action_recommendation": f"Monitor {ticker} filing updates and operating margin trend.",
+                    "is_active": True,
+                }
+                df_alerts = pd.concat([df_alerts, pd.DataFrame([alt])], ignore_index=True).drop_duplicates(
+                    subset=["ticker", "title"], keep="last"
+                ).reset_index(drop=True)
+        write_table(df_alerts, self.gold_dir / "watchlist_alerts.parquet")
+
+        # Optional Spark Delta Lake write
+        if self.spark is not None:
+            try:
+                gold_delta = self.gold_dir / "delta"
+                self.spark.createDataFrame(df_companies).write.format("delta").mode("overwrite").save(str(gold_delta / "companies"))
+                self.spark.createDataFrame(df_filings).write.format("delta").mode("overwrite").save(str(gold_delta / "filings"))
+                self.spark.createDataFrame(df_prices).write.format("delta").mode("overwrite").save(str(gold_delta / "prices"))
+            except Exception as exc:
+                print(f"[Lakehouse Engine] Delta format incremental write: {exc}")
+
+        # Update data_freshness.json
+        freshness_path = self.gold_dir / "data_freshness.json"
+        freshness_meta = {}
+        if freshness_path.exists():
+            try:
+                freshness_meta = json.loads(freshness_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        freshness_meta["last_ingestion_utc"] = datetime.now(timezone.utc).isoformat()
+        freshness_meta["data_freshness"] = "Fresh as of Today"
+        freshness_meta["tables"] = {
+            "companies": len(df_companies),
+            "filings": len(df_filings),
+            "filing_diffs": len(df_diffs),
+            "risk_scores": len(df_risks),
+            "daily_prices": len(df_prices),
+            "event_returns": len(df_events),
+            "fundamentals": len(df_fundamentals),
+            "company_comparisons": len(df_comps),
+            "watchlist_alerts": len(df_alerts),
+        }
+        freshness_path.write_text(json.dumps(freshness_meta, indent=2), encoding="utf-8")
+
+        # Sync dashboard.json
+        dashboard_json_path = ROOT / "frontend" / "private" / "dashboard.json"
+        if dashboard_json_path.parent.exists():
+            payload = {
+                "companies": json.loads(df_companies.to_json(orient="records", date_format="iso")),
+                "filings": json.loads(df_filings.to_json(orient="records", date_format="iso")),
+                "filing_diffs": json.loads(df_diffs.to_json(orient="records", date_format="iso")),
+                "risk_scores": json.loads(df_risks.to_json(orient="records", date_format="iso")),
+                "daily_prices": json.loads(df_prices.to_json(orient="records", date_format="iso")),
+                "event_returns": json.loads(df_events.to_json(orient="records", date_format="iso")),
+                "fundamentals": json.loads(df_fundamentals.to_json(orient="records", date_format="iso")),
+                "company_comparisons": json.loads(df_comps.to_json(orient="records", date_format="iso")),
+                "watchlist_alerts": json.loads(df_alerts.to_json(orient="records", date_format="iso")),
+                "freshness": freshness_meta,
+            }
+            dashboard_json_path.write_text(json.dumps(payload, default=str), encoding="utf-8")
+
+        duration_ms = round((time.time() - t0) * 1000, 2)
+        print(f"[Lakehouse Engine] Incremental merge for {ticker} completed in {duration_ms}ms.")
+
+        return {
+            "status": "success",
+            "ticker": ticker,
+            "duration_ms": duration_ms,
+            "tables": freshness_meta.get("tables", {}),
+        }
+
 
 def get_lakehouse_engine(spark_session: Any = None) -> LakehouseEngine:
     return LakehouseEngine(spark_session=spark_session)

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
+import secuLenseLogo from './assets/SecuLenseLogo.png';
 
 const PRIMARY_HUBS = [
   { id: 'Home', label: 'Home', icon: '⌂' },
@@ -65,30 +66,89 @@ function CompanySearchBar({
 }) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
+  const [apiResults, setApiResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
   const wrapRef = useRef(null);
+  const searchTimeoutRef = useRef(null);
 
-  const merged = useMemo(() => {
+  const localMap = useMemo(() => {
     const map = new Map();
     for (const c of trackedCompanies || []) {
-      map.set(c.ticker, c);
+      map.set(c.ticker, { ...c, is_ingested: true });
     }
     for (const c of allCompanies || []) {
-      if (!map.has(c.ticker)) {
-        map.set(c.ticker, c);
-      }
+      map.set(c.ticker, { ...c, is_ingested: true });
     }
-    return Array.from(map.values());
+    return map;
   }, [trackedCompanies, allCompanies]);
+
+  // Debounced API search across SEC EDGAR & global markets
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || q.length < 1) {
+      setApiResults([]);
+      setIsSearching(false);
+      return;
+    }
+
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+    }
+
+    searchTimeoutRef.current = setTimeout(async () => {
+      try {
+        setIsSearching(true);
+        const res = await fetch(`/api/companies/search?query=${encodeURIComponent(q)}&limit=10`);
+        if (res.ok) {
+          const body = await res.json();
+          setApiResults(body.companies || []);
+        }
+      } catch (err) {
+        // Fallback gracefully to local matches
+      } finally {
+        setIsSearching(false);
+      }
+    }, 200);
+
+    return () => {
+      if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+    };
+  }, [query]);
 
   const matches = useMemo(() => {
     if (!query.trim()) return [];
     const q = query.toLowerCase().trim();
-    return merged.filter(
-      (c) =>
+    const list = [];
+    const seen = new Set();
+
+    // 1. Local already-ingested matches first
+    for (const c of localMap.values()) {
+      if (
         c.ticker.toLowerCase().includes(q) ||
         (c.company_name && c.company_name.toLowerCase().includes(q))
-    ).slice(0, 8);
-  }, [merged, query]);
+      ) {
+        list.push({ ...c, is_ingested: true });
+        seen.add(c.ticker);
+      }
+    }
+
+    // 2. Add API discovery matches
+    for (const r of apiResults) {
+      if (!seen.has(r.ticker)) {
+        list.push({
+          ticker: r.ticker,
+          company_name: r.company_name,
+          exchange: r.exchange,
+          sector: r.sector,
+          sec_applicable: r.sec_applicable,
+          is_ingested: false,
+        });
+        seen.add(r.ticker);
+      }
+    }
+
+    return list.slice(0, 8);
+  }, [query, localMap, apiResults]);
 
   useEffect(() => {
     function handleClickOutside(e) {
@@ -112,7 +172,7 @@ function CompanySearchBar({
   }
 
   return (
-    <div className={`search-input-wrap ${className}`} ref={wrapRef} style={style}>
+    <div className={`search-input-wrap ${className}`} ref={wrapRef} style={{ width: '100%', position: 'relative', display: 'flex', alignItems: 'center', ...style }}>
       <span className="search-icon">🔍</span>
       <input
         type="text"
@@ -127,7 +187,7 @@ function CompanySearchBar({
           if (query.trim()) setOpen(true);
         }}
         onKeyDown={handleKeyDown}
-        style={inputStyle}
+        style={{ width: '100%', boxSizing: 'border-box', paddingLeft: '38px', paddingRight: '16px', ...inputStyle }}
       />
       {open && matches.length > 0 && (
         <div className="search-autocomplete-dropdown">
@@ -145,7 +205,20 @@ function CompanySearchBar({
                 <span className="autocomplete-ticker">{c.ticker}</span>
                 <span className="autocomplete-name">{c.company_name}</span>
               </div>
-              <span className="autocomplete-badge">{c.exchange || 'SEC'}: {c.sector || 'Equities'}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                {c.is_ingested ? (
+                  <span className="autocomplete-badge-ingested" title="Ready in Lakehouse Gold">
+                    ✓ Lakehouse Gold
+                  </span>
+                ) : (
+                  <span className="autocomplete-badge-discover" title="Click to auto-fetch SEC filings & market data">
+                    ⚡ Auto-Ingest
+                  </span>
+                )}
+                <span className="autocomplete-badge">
+                  {c.exchange || (c.sec_applicable ? 'SEC' : 'Global')}
+                </span>
+              </div>
             </div>
           ))}
         </div>
@@ -697,7 +770,11 @@ function CopilotDrawer({
       <aside className={`copilot-drawer ${open ? 'open' : ''}`} aria-label="Secu AI Drawer">
         <div className="copilot-drawer-head">
           <div className="copilot-brand-wrap">
-            <div className="copilot-icon-badge"></div>
+            <img
+              src={secuLenseLogo}
+              alt="SecuLense Logo"
+              className="copilot-icon-badge"
+            />
             <div className="copilot-title-box">
               <b>Secu AI</b>
               <small>Evidence-backed SEC &amp; ML research intelligence</small>
@@ -964,6 +1041,7 @@ function App() {
   const [copilotBusy, setCopilotBusy] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'TSLA', 'META']);
+  const [ingestionBanner, setIngestionBanner] = useState(null);
 
   useEffect(() => {
     function onKeyDown(e) {
@@ -1026,6 +1104,20 @@ function App() {
       active = false;
     };
   }, [auth.user]);
+
+  async function reloadLakehouseData() {
+    try {
+      const res = await fetch('/api/data');
+      if (res.ok) {
+        const payload = await res.json();
+        setData(payload);
+        return payload;
+      }
+    } catch (err) {
+      console.warn('Error reloading Lakehouse dataset:', err);
+    }
+    return null;
+  }
 
   const companies = useMemo(() => data?.companies ?? [], [data]);
   const filings = useMemo(() => {
@@ -1123,21 +1215,99 @@ function App() {
     return { ...last, change, changePct };
   }, [prices]);
 
-  function handleSelectCompany(targetTicker, sectionId = 'overview') {
-    if (targetTicker && targetTicker !== 'All companies') {
-      setTicker(targetTicker);
-    } else if (ticker === 'All companies') {
-      setTicker('AAPL');
-    }
+  async function handleSelectCompany(targetTicker, sectionId = 'overview') {
+    if (!targetTicker) return;
+    const cleanTicker = targetTicker === 'All companies' ? 'AAPL' : targetTicker.trim().toUpperCase();
+
+    // Check if the ticker is already loaded in Gold tables
+    const alreadyIngested = (data?.companies || []).some((c) => c.ticker === cleanTicker);
+
+    setTicker(cleanTicker);
     setPage('Lense');
     setLenseSubSection(sectionId);
     setToolsDropdownOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
     if (sectionId && sectionId !== 'overview') {
       setTimeout(() => {
         const el = document.getElementById(`lense-${sectionId}`);
         if (el) el.scrollIntoView({ behavior: 'smooth' });
       }, 100);
+    }
+
+    // If company is not yet in Gold Lakehouse, trigger non-blocking auto-ingestion
+    if (!alreadyIngested && cleanTicker !== 'ALL COMPANIES') {
+      setIngestionBanner({
+        ticker: cleanTicker,
+        message: `Ingesting SEC EDGAR filings & market price data for ${cleanTicker}...`,
+        busy: true,
+      });
+
+      try {
+        const res = await fetch('/api/companies/ingest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ticker: cleanTicker }),
+        });
+        const body = await res.json();
+
+        if (body.status === 'ready') {
+          await reloadLakehouseData();
+          setIngestionBanner({
+            ticker: cleanTicker,
+            message: `✓ ${cleanTicker} is ready in Lakehouse Gold.`,
+            busy: false,
+          });
+          setTimeout(() => setIngestionBanner(null), 3500);
+          return;
+        }
+
+        // Poll for background ingestion completion (up to 15s)
+        let attempts = 0;
+        const interval = setInterval(async () => {
+          attempts += 1;
+          try {
+            const statusRes = await fetch(`/api/companies/status/${cleanTicker}`);
+            if (statusRes.ok) {
+              const statusData = await statusRes.json();
+              if (statusData.status === 'ready') {
+                clearInterval(interval);
+                await reloadLakehouseData();
+                setIngestionBanner({
+                  ticker: cleanTicker,
+                  message: `✓ ${cleanTicker} successfully processed through Bronze, Silver & Gold!`,
+                  busy: false,
+                });
+                setTimeout(() => setIngestionBanner(null), 4000);
+              } else if (statusData.status === 'error') {
+                clearInterval(interval);
+                setIngestionBanner({
+                  ticker: cleanTicker,
+                  message: `Notice: Ingestion finished with note: ${statusData.error || 'standard market profile'}.`,
+                  busy: false,
+                });
+                await reloadLakehouseData();
+                setTimeout(() => setIngestionBanner(null), 5000);
+              }
+            }
+          } catch (pollErr) {
+            // Ignore temporary network glitch while polling
+          }
+
+          if (attempts >= 15) {
+            clearInterval(interval);
+            await reloadLakehouseData();
+            setIngestionBanner(null);
+          }
+        }, 1000);
+      } catch (ingestErr) {
+        setIngestionBanner({
+          ticker: cleanTicker,
+          message: `Could not trigger ingestion for ${cleanTicker}: ${ingestErr.message}`,
+          busy: false,
+        });
+        setTimeout(() => setIngestionBanner(null), 4000);
+      }
     }
   }
 
@@ -1252,7 +1422,12 @@ function App() {
     return (
       <div className="auth-shell">
         <div className="auth-card" style={{ textAlign: 'center' }}>
-          <div className="brand-icon" style={{ margin: '0 auto 16px' }}>S</div>
+          <img
+            src={secuLenseLogo}
+            alt="SecuLense Logo"
+            className="brand-icon"
+            style={{ width: '48px', height: '48px', margin: '0 auto 16px', borderRadius: '12px', objectFit: 'cover' }}
+          />
           <h2>SecuLense Financial Research</h2>
           <p>Initializing secure Lakehouse session...</p>
         </div>
@@ -1273,12 +1448,18 @@ function App() {
 
   return (
     <div className="shell">
+      {ingestionBanner && (
+        <div className="ingestion-progress-banner">
+          {ingestionBanner.busy && <span className="ingestion-progress-spinner" />}
+          <span>{ingestionBanner.message}</span>
+        </div>
+      )}
       {/* -------------------- GLOBAL TOP NAVIGATION BAR (STICKY ACROSS ALL PAGES) -------------------- */}
       <header className="top-nav">
         {/* Left: Brand Logo & Main Tabs */}
         <div className="top-nav-left">
           <div className="top-nav-brand" onClick={() => setPage('Home')}>
-            <span className="brand-icon">S</span>
+            <img src={secuLenseLogo} alt="SecuLense Logo" className="brand-icon" />
             <div>
               <b>SecuLense</b>
               <small>Institutional Financial Platform</small>
@@ -1357,14 +1538,23 @@ function App() {
         </div>
 
         {/* Right: Global Company Search Bar, Lakehouse status, User Account */}
-        <div className="top-nav-right">
+        <div className="top-nav-right" style={{ flex: '1 1 auto', justifyContent: 'flex-end', maxWidth: '820px' }}>
           <CompanySearchBar
             placeholder="Search for a company (e.g. AAPL, NVDA)..."
             onSelect={handleSelectCompany}
             trackedCompanies={TRACKED_COMPANIES}
             allCompanies={companies}
-            style={{ width: '380px', maxWidth: '440px', flex: '1 1 340px' }}
-            inputStyle={{ height: '38px', fontSize: '12px', background: '#0a1724', borderColor: '#24455c', borderRadius: '10px' }}
+            style={{ width: '520px', maxWidth: '640px', flex: '1 1 380px' }}
+            inputStyle={{
+              height: '38px',
+              fontSize: '12.5px',
+              background: '#0a1724',
+              borderColor: '#24455c',
+              borderRadius: '10px',
+              width: '100%',
+              paddingLeft: '38px',
+              color: '#fff',
+            }}
           />
           <div className="freshness-pill">
             <span className="freshness-dot" />
@@ -1509,7 +1699,12 @@ function HomeView({ onSelectCompany, allCompanies }) {
   return (
     <div className="screener-home">
       <div className="screener-home-brand">
-        <div className="brand-icon" style={{ width: '48px', height: '48px', fontSize: '24px' }}>S</div>
+        <img
+          src={secuLenseLogo}
+          alt="SecuLense Logo"
+          className="brand-icon"
+          style={{ width: '56px', height: '56px', borderRadius: '14px', objectFit: 'cover' }}
+        />
         <div className="brand-logo-screener">
           Secu<span>Lense</span>
         </div>
@@ -1519,13 +1714,14 @@ function HomeView({ onSelectCompany, allCompanies }) {
       </p>
 
       {/* Prominent Screener Search Box */}
-      <div className="screener-home-search-box">
+      <div className="screener-home-search-box" style={{ maxWidth: '820px', width: '100%' }}>
         <CompanySearchBar
           placeholder="Search for a company..."
           onSelect={onSelectCompany}
           trackedCompanies={TRACKED_COMPANIES}
           allCompanies={allCompanies}
-          inputStyle={{ height: '52px', fontSize: '15px' }}
+          style={{ width: '100%' }}
+          inputStyle={{ height: '54px', fontSize: '15.5px', width: '100%' }}
           autoFocus={true}
         />
       </div>
@@ -3010,7 +3206,12 @@ function AuthScreen({ setup, busy, error, onSubmit }) {
       <div className="auth-grid" />
       <div className="auth-card">
         <div className="auth-brand">
-          <div className="brand-icon">S</div>
+          <img
+            src={secuLenseLogo}
+            alt="SecuLense Logo"
+            className="brand-icon"
+            style={{ width: '42px', height: '42px', borderRadius: '12px', objectFit: 'cover' }}
+          />
           <div>
             <b>SecuLense</b>
             <small>Institutional Financial Platform</small>
