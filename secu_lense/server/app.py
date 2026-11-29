@@ -31,6 +31,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from secu_lense import config
+from secu_lense.massive_guard import massive_guard
 from secu_lense.server.auth import AuthStore, COOKIE_NAME, SESSION_HOURS
 from secu_lense.sources import read_table
 
@@ -242,8 +243,16 @@ def health():
         "stack": "React + FastAPI (Python)",
         "version": "0.1.0",
         "lakehouse_engine": "PySpark & Databricks Delta Lake",
+        "market_data_provider": os.environ.get("MARKET_DATA_PROVIDER", "yfinance"),
+        "massive_quota": massive_guard.get_quota_status(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/api/massive/quota")
+def get_massive_quota():
+    """Returns current Massive API usage, remaining quota, and cached tickers."""
+    return massive_guard.get_quota_status()
 
 
 # ---------------------------------------------------------------------------
@@ -667,64 +676,7 @@ def get_market_data(ticker: str, _: dict = Depends(require_user)):
         return res
 
     api_key = get_massive_api_key()
-    if not api_key:
-        return {"provider_configured": False, "results": []}
-
-    today = datetime.now(ZoneInfo("America/New_York")).date()
-    start = today - timedelta(days=370)
-    query = urlencode({"adjusted": "true", "sort": "asc", "limit": "5000"})
-    url = f"https://api.massive.com/v2/aggs/ticker/{ticker}/range/1/day/{start.isoformat()}/{today.isoformat()}?{query}"
-    req = Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "SecuLense local research dashboard",
-            "Authorization": f"Bearer {api_key}",
-        },
-    )
-    try:
-        with urlopen(req, timeout=12) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        return {
-            "provider_configured": True,
-            "error": f"Could not fetch Massive daily prices ({type(exc).__name__}).",
-            "results": [],
-        }
-
-    if payload.get("status") not in {"OK", "DELAYED"}:
-        return {
-            "provider_configured": True,
-            "error": str(payload.get("message") or payload.get("status") or "Provider returned no price data."),
-            "results": [],
-        }
-
-    results = []
-    for row in payload.get("results", []):
-        try:
-            stamp = datetime.fromtimestamp(float(row["t"]) / 1000, tz=timezone.utc).astimezone(ZoneInfo("America/New_York"))
-            results.append({
-                "ticker": ticker,
-                "trade_date": stamp.date().isoformat(),
-                "open": row.get("o"),
-                "high": row.get("h"),
-                "low": row.get("l"),
-                "close": row.get("c"),
-                "adjusted_close": row.get("c"),
-                "volume": row.get("v"),
-                "data_source": "Massive real market data",
-                "is_synthetic": False,
-            })
-        except (KeyError, TypeError, ValueError, OSError):
-            continue
-
-    res = {
-        "provider_configured": True,
-        "source": "Massive",
-        "data_mode": "live_provider",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "results": results,
-    }
+    res = massive_guard.fetch_market_data(ticker=ticker, api_key=api_key)
     market_cache[ticker] = (time.monotonic(), res)
     return res
 
