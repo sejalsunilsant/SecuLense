@@ -1171,23 +1171,36 @@ function App() {
   const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'TSLA', 'META']);
   const [ingestionBanner, setIngestionBanner] = useState(null);
   const [isCompanyLoading, setIsCompanyLoading] = useState(false);
-  const [splashActive, setSplashActive] = useState(true);
+  const [splashMinElapsed, setSplashMinElapsed] = useState(false);
   const [splashStep, setSplashStep] = useState(0);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [splashDone, setSplashDone] = useState(false);
 
   useEffect(() => {
     // 4-second curated landing animation with progressive status updates
     const t1 = setTimeout(() => setSplashStep(1), 1100);
     const t2 = setTimeout(() => setSplashStep(2), 2200);
     const t3 = setTimeout(() => setSplashStep(3), 3200);
-    const endTimer = setTimeout(() => setSplashActive(false), 4000);
+    const minTimer = setTimeout(() => setSplashMinElapsed(true), 4000);
 
     return () => {
       clearTimeout(t1);
       clearTimeout(t2);
       clearTimeout(t3);
-      clearTimeout(endTimer);
+      clearTimeout(minTimer);
     };
   }, []);
+
+  // When BOTH the 4-second minimum timer AND auth loading are ready, smoothly transition
+  useEffect(() => {
+    if (splashMinElapsed && !auth.loading) {
+      setSplashExiting(true);
+      const exitTimer = setTimeout(() => {
+        setSplashDone(true);
+      }, 500);
+      return () => clearTimeout(exitTimer);
+    }
+  }, [splashMinElapsed, auth.loading]);
 
   useEffect(() => {
     function onKeyDown(e) {
@@ -1580,15 +1593,17 @@ function App() {
     }
   }
 
-  if (splashActive || auth.loading) {
+  if (!splashDone) {
     const splashMessages = [
       'Initializing PySpark & Databricks Delta Lake...',
       'Connecting SEC EDGAR real-time filing disclosures...',
       'Pre-warming quantitative risk & ML inference pipeline...',
-      'Launching SecuLense Workspace...',
+      auth.loading
+        ? 'Connecting to Lakehouse session (waking up cloud server)...'
+        : 'Launching SecuLense Workspace...',
     ];
     return (
-      <div className="landing-splash-page">
+      <div className={`landing-splash-page ${splashExiting ? 'exiting' : ''}`}>
         <div className="landing-splash-grid" />
         <div className="landing-splash-card">
           <div className="landing-splash-logo-wrap">
