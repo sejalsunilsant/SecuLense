@@ -1662,9 +1662,7 @@ function App() {
             <img src={secuLenseLogo} alt="SecuLense Logo" className="brand-icon" />
             <div>
               <b>SecuLense</b>
-              <p>INTELLIGENT FINANCIAL RESEARCH
-                See Beyond the Numbers.
-                Analyze financial performance, uncover corporate risks, and transform complex market data into actionable insights.</p>
+              <small>Institutional Financial Platform</small>
             </div>
           </div>
 
