@@ -2215,6 +2215,185 @@ td b {
   background: #17332d
 }
 
+/* ==========================================================================
+   Landing Splash Screen (4-Second Centered Card with Zoom-Out Animation)
+   ========================================================================== */
+
+.landing-splash-page {
+  position: fixed;
+  inset: 0;
+  z-index: 999999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(ellipse at 50% 25%, #143547 0%, #08131d 55%, #04090e 100%);
+  overflow: hidden;
+  padding: 24px;
+  transition: opacity 0.5s ease, transform 0.5s ease;
+}
+
+.landing-splash-page.exiting {
+  opacity: 0;
+  transform: scale(0.96);
+  pointer-events: none;
+}
+
+.landing-splash-grid {
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(rgba(0, 240, 255, 0.05) 1px, transparent 1px),
+                    linear-gradient(90deg, rgba(0, 240, 255, 0.05) 1px, transparent 1px);
+  background-size: 44px 44px;
+  mask-image: radial-gradient(circle at 50% 50%, black 45%, transparent 80%);
+  pointer-events: none;
+}
+
+.landing-splash-card {
+  position: relative;
+  width: min(92vw, 450px);
+  background: linear-gradient(155deg, rgba(16, 32, 46, 0.96), rgba(9, 18, 27, 0.99));
+  border: 1px solid rgba(0, 240, 255, 0.42);
+  border-radius: 22px;
+  padding: 42px 34px 34px;
+  text-align: center;
+  box-shadow: 0 0 55px rgba(0, 240, 255, 0.18), 0 32px 85px rgba(0, 0, 0, 0.88), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  animation: landingCardZoomOut 4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: center center;
+}
+
+@keyframes landingCardZoomOut {
+  0% {
+    opacity: 0;
+    transform: scale(1.16);
+  }
+  12% {
+    opacity: 1;
+    transform: scale(1.04);
+  }
+  45% {
+    transform: scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1.0);
+  }
+}
+
+.landing-splash-logo-wrap {
+  position: relative;
+  width: 68px;
+  height: 68px;
+  margin-bottom: 18px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.landing-splash-logo {
+  width: 64px;
+  height: 64px;
+  border-radius: 16px;
+  object-fit: cover;
+  position: relative;
+  z-index: 2;
+  box-shadow: 0 0 24px rgba(0, 240, 255, 0.35);
+}
+
+.landing-splash-glow {
+  position: absolute;
+  inset: -8px;
+  border-radius: 22px;
+  background: radial-gradient(circle, rgba(0, 240, 255, 0.4) 0%, transparent 70%);
+  animation: splashLogoPulse 2s ease-in-out infinite alternate;
+  z-index: 1;
+}
+
+@keyframes splashLogoPulse {
+  0% { transform: scale(0.9); opacity: 0.5; }
+  100% { transform: scale(1.15); opacity: 0.9; }
+}
+
+.landing-splash-title {
+  font-size: 26px;
+  font-weight: 850;
+  color: #f1f7f9;
+  margin: 0 0 4px;
+  letter-spacing: -0.6px;
+}
+
+.landing-splash-title span {
+  color: #00f0ff;
+  text-shadow: 0 0 16px rgba(0, 240, 255, 0.4);
+}
+
+.landing-splash-badge {
+  font-size: 11px;
+  font-weight: 750;
+  color: #00f0ff;
+  text-transform: uppercase;
+  letter-spacing: 2px;
+  margin-bottom: 12px;
+}
+
+.landing-splash-desc {
+  font-size: 12.5px;
+  color: #92abbd;
+  line-height: 1.55;
+  margin: 0 0 24px;
+  max-width: 360px;
+}
+
+.landing-splash-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  color: #45c99c;
+  font-size: 12.5px;
+  font-weight: 600;
+  min-height: 24px;
+  margin-bottom: 18px;
+}
+
+.landing-splash-step-text {
+  animation: splashTextFade 0.4s ease-out forwards;
+}
+
+@keyframes splashTextFade {
+  0% { opacity: 0; transform: translateY(4px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+.landing-splash-progress-track {
+  width: 100%;
+  height: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 4px;
+  overflow: hidden;
+  position: relative;
+}
+
+.landing-splash-progress-bar {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #00f0ff, #10b981);
+  box-shadow: 0 0 10px rgba(0, 240, 255, 0.6);
+  border-radius: 4px;
+  animation: splashProgressFill 4s cubic-bezier(0.2, 0.8, 0.4, 1) forwards;
+}
+
+@keyframes splashProgressFill {
+  0% { width: 0%; }
+  25% { width: 32%; }
+  55% { width: 68%; }
+  85% { width: 92%; }
+  100% { width: 100%; }
+}
+
+.auth-shell,
 .auth-page {
   position: relative;
   min-height: 100vh;

@@ -1171,6 +1171,36 @@ function App() {
   const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'TSLA', 'META']);
   const [ingestionBanner, setIngestionBanner] = useState(null);
   const [isCompanyLoading, setIsCompanyLoading] = useState(false);
+  const [splashMinElapsed, setSplashMinElapsed] = useState(false);
+  const [splashStep, setSplashStep] = useState(0);
+  const [splashExiting, setSplashExiting] = useState(false);
+  const [splashDone, setSplashDone] = useState(false);
+
+  useEffect(() => {
+    // 4-second curated landing animation with progressive status updates
+    const t1 = setTimeout(() => setSplashStep(1), 1100);
+    const t2 = setTimeout(() => setSplashStep(2), 2200);
+    const t3 = setTimeout(() => setSplashStep(3), 3200);
+    const minTimer = setTimeout(() => setSplashMinElapsed(true), 4000);
+
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      clearTimeout(t3);
+      clearTimeout(minTimer);
+    };
+  }, []);
+
+  // When BOTH the 4-second minimum timer AND auth loading are ready, smoothly transition
+  useEffect(() => {
+    if (splashMinElapsed && !auth.loading) {
+      setSplashExiting(true);
+      const exitTimer = setTimeout(() => {
+        setSplashDone(true);
+      }, 500);
+      return () => clearTimeout(exitTimer);
+    }
+  }, [splashMinElapsed, auth.loading]);
 
   useEffect(() => {
     function onKeyDown(e) {
@@ -1563,18 +1593,43 @@ function App() {
     }
   }
 
-  if (auth.loading) {
+  if (!splashDone) {
+    const splashMessages = [
+      'Initializing PySpark & Databricks Delta Lake...',
+      'Connecting SEC EDGAR real-time filing disclosures...',
+      'Pre-warming quantitative risk & ML inference pipeline...',
+      auth.loading
+        ? 'Connecting to Lakehouse session (waking up cloud server)...'
+        : 'Launching SecuLense Workspace...',
+    ];
     return (
-      <div className="auth-shell">
-        <div className="auth-card" style={{ textAlign: 'center' }}>
-          <img
-            src={secuLenseLogo}
-            alt="SecuLense Logo"
-            className="brand-icon"
-            style={{ width: '48px', height: '48px', margin: '0 auto 16px', borderRadius: '12px', objectFit: 'cover' }}
-          />
-          <h2>SecuLense Financial Research</h2>
-          <p>Initializing secure Lakehouse session...</p>
+      <div className={`landing-splash-page ${splashExiting ? 'exiting' : ''}`}>
+        <div className="landing-splash-grid" />
+        <div className="landing-splash-card">
+          <div className="landing-splash-logo-wrap">
+            <img
+              src={secuLenseLogo}
+              alt="SecuLense Logo"
+              className="landing-splash-logo"
+            />
+            <div className="landing-splash-glow" />
+          </div>
+          <h1 className="landing-splash-title">Secu<span>Lense</span></h1>
+          <div className="landing-splash-badge">Institutional Financial Lakehouse</div>
+          <p className="landing-splash-desc">
+            Multi-Horizon SEC Filing Risk Intelligence &amp; Quantitative Model Analytics
+          </p>
+
+          <div className="landing-splash-status">
+            <span className="ingestion-progress-spinner" style={{ width: '15px', height: '15px', borderWidth: '2px' }} />
+            <span key={splashStep} className="landing-splash-step-text">
+              {splashMessages[splashStep] || splashMessages[0]}
+            </span>
+          </div>
+
+          <div className="landing-splash-progress-track">
+            <div className="landing-splash-progress-bar" />
+          </div>
         </div>
       </div>
     );
