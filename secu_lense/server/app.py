@@ -1620,15 +1620,8 @@ if FRONTEND_DIST.exists():
             raise HTTPException(status_code=404, detail="API endpoint not found.")
         file_path = FRONTEND_DIST / full_path
         if file_path.is_file():
-            resp = FileResponse(file_path)
-            if full_path.startswith("assets/"):
-                resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
-            return resp
-        resp = FileResponse(FRONTEND_DIST / "index.html")
-        resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
-        resp.headers["Pragma"] = "no-cache"
-        resp.headers["Expires"] = "0"
-        return resp
+            return FileResponse(file_path)
+        return FileResponse(FRONTEND_DIST / "index.html")
 
 
 def main():

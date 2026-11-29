@@ -291,44 +291,8 @@ function CompanySearchBar({
           if (query.trim()) setOpen(true);
         }}
         onKeyDown={handleKeyDown}
-        style={{ width: '100%', boxSizing: 'border-box', paddingLeft: '38px', paddingRight: query.trim() ? '85px' : '16px', ...inputStyle }}
+        style={{ width: '100%', boxSizing: 'border-box', paddingLeft: '38px', paddingRight: '16px', ...inputStyle }}
       />
-      {query.trim() && (
-        <button
-          type="button"
-          className="search-submit-btn"
-          onClick={() => {
-            if (matches.length > 0) {
-              onSelect(matches[0].ticker);
-              setQuery('');
-              setOpen(false);
-            }
-          }}
-          title="Search company"
-          style={{
-            position: 'absolute',
-            right: '8px',
-            top: '50%',
-            transform: 'translateY(-50%)',
-            background: 'linear-gradient(135deg, rgba(0, 240, 255, 0.18), rgba(16, 185, 129, 0.18))',
-            border: '1px solid rgba(0, 240, 255, 0.45)',
-            color: '#00f0ff',
-            borderRadius: '6px',
-            padding: '5px 10px',
-            fontSize: '11px',
-            fontWeight: 700,
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '5px',
-            boxShadow: '0 0 10px rgba(0, 240, 255, 0.25)',
-            zIndex: 2,
-          }}
-        >
-          <SearchIcon size={12} color="#00f0ff" />
-          <span>Search</span>
-        </button>
-      )}
       {open && matches.length > 0 && (
         <div className="search-autocomplete-dropdown">
           {matches.map((c) => (
@@ -1601,16 +1565,20 @@ function App() {
 
   if (auth.loading) {
     return (
-      <div className="auth-shell">
-        <div className="auth-card" style={{ textAlign: 'center' }}>
+      <div className="auth-page">
+        <div className="auth-grid" />
+        <div className="auth-card" style={{ textAlign: 'center', width: 'min(100%, 420px)', padding: '36px 28px' }}>
           <img
             src={secuLenseLogo}
             alt="SecuLense Logo"
             className="brand-icon"
-            style={{ width: '48px', height: '48px', margin: '0 auto 16px', borderRadius: '12px', objectFit: 'cover' }}
+            style={{ width: '56px', height: '56px', margin: '0 auto 16px', borderRadius: '14px', objectFit: 'cover', display: 'block', boxShadow: '0 0 20px rgba(0, 240, 255, 0.25)' }}
           />
-          <h2>SecuLense Financial Research</h2>
-          <p>Initializing secure Lakehouse session...</p>
+          <h2 style={{ fontSize: '20px', fontWeight: 800, color: '#f1f7f9', margin: '0 0 8px' }}>SecuLense Financial Research</h2>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', marginTop: '14px', color: '#68d1b5', fontSize: '13px' }}>
+            <span className="ingestion-progress-spinner" style={{ width: '16px', height: '16px' }} />
+            <span>Initializing secure Lakehouse session...</span>
+          </div>
         </div>
       </div>
     );

@@ -2215,6 +2215,7 @@ td b {
   background: #17332d
 }
 
+.auth-shell,
 .auth-page {
   position: relative;
   min-height: 100vh;
