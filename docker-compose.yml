@@ -1,6 +1,22 @@
 services:
   app:
-    build: .
-    ports: ["8000:8000"]
-    env_file: .env
-    volumes: ["./data:/app/data"]
+    container_name: seculense-app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - SECULENSE_HOST=0.0.0.0
+      - SECULENSE_PORT=8000
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
