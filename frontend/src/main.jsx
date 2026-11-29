@@ -291,8 +291,44 @@ function CompanySearchBar({
           if (query.trim()) setOpen(true);
         }}
         onKeyDown={handleKeyDown}
-        style={{ width: '100%', boxSizing: 'border-box', paddingLeft: '38px', paddingRight: '16px', ...inputStyle }}
+        style={{ width: '100%', boxSizing: 'border-box', paddingLeft: '38px', paddingRight: query.trim() ? '85px' : '16px', ...inputStyle }}
       />
+      {query.trim() && (
+        <button
+          type="button"
+          className="search-submit-btn"
+          onClick={() => {
+            if (matches.length > 0) {
+              onSelect(matches[0].ticker);
+              setQuery('');
+              setOpen(false);
+            }
+          }}
+          title="Search company"
+          style={{
+            position: 'absolute',
+            right: '8px',
+            top: '50%',
+            transform: 'translateY(-50%)',
+            background: 'linear-gradient(135deg, rgba(0, 240, 255, 0.18), rgba(16, 185, 129, 0.18))',
+            border: '1px solid rgba(0, 240, 255, 0.45)',
+            color: '#00f0ff',
+            borderRadius: '6px',
+            padding: '5px 10px',
+            fontSize: '11px',
+            fontWeight: 700,
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '5px',
+            boxShadow: '0 0 10px rgba(0, 240, 255, 0.25)',
+            zIndex: 2,
+          }}
+        >
+          <SearchIcon size={12} color="#00f0ff" />
+          <span>Search</span>
+        </button>
+      )}
       {open && matches.length > 0 && (
         <div className="search-autocomplete-dropdown">
           {matches.map((c) => (
