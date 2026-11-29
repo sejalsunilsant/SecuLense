@@ -64,6 +64,22 @@ TABLES = (
 )
 
 auth_store = AuthStore()
+
+
+def seed_admin_if_configured() -> None:
+    """Auto-seeds an initial admin user on startup if configured via environment variables."""
+    if auth_store.user_count() == 0:
+        admin_user = os.environ.get("ADMIN_USERNAME")
+        admin_pass = os.environ.get("ADMIN_PASSWORD")
+        if admin_user and admin_pass:
+            try:
+                auth_store.create_first_user(admin_user, admin_pass)
+                log.info("Auto-seeded admin user '%s' from environment variables.", admin_user)
+            except Exception as exc:
+                log.warning("Could not auto-seed admin user: %s", exc)
+
+
+seed_admin_if_configured()
 market_cache: dict[str, tuple[float, dict]] = {}
 login_attempts: dict[str, list[float]] = {}
 signup_attempts: dict[str, list[float]] = {}
