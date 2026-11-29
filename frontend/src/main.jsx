@@ -1171,6 +1171,23 @@ function App() {
   const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'TSLA', 'META']);
   const [ingestionBanner, setIngestionBanner] = useState(null);
   const [isCompanyLoading, setIsCompanyLoading] = useState(false);
+  const [splashActive, setSplashActive] = useState(true);
+  const [splashStep, setSplashStep] = useState(0);
+
+  useEffect(() => {
+    // 4-second curated landing animation with progressive status updates
+    const t1 = setTimeout(() => setSplashStep(1), 1100);
+    const t2 = setTimeout(() => setSplashStep(2), 2200);
+    const t3 = setTimeout(() => setSplashStep(3), 3200);
+    const endTimer = setTimeout(() => setSplashActive(false), 4000);
+
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+      clearTimeout(t3);
+      clearTimeout(endTimer);
+    };
+  }, []);
 
   useEffect(() => {
     function onKeyDown(e) {
@@ -1563,21 +1580,40 @@ function App() {
     }
   }
 
-  if (auth.loading) {
+  if (splashActive || auth.loading) {
+    const splashMessages = [
+      'Initializing PySpark & Databricks Delta Lake...',
+      'Connecting SEC EDGAR real-time filing disclosures...',
+      'Pre-warming quantitative risk & ML inference pipeline...',
+      'Launching SecuLense Workspace...',
+    ];
     return (
-      <div className="auth-page">
-        <div className="auth-grid" />
-        <div className="auth-card" style={{ textAlign: 'center', width: 'min(100%, 420px)', padding: '36px 28px' }}>
-          <img
-            src={secuLenseLogo}
-            alt="SecuLense Logo"
-            className="brand-icon"
-            style={{ width: '56px', height: '56px', margin: '0 auto 16px', borderRadius: '14px', objectFit: 'cover', display: 'block', boxShadow: '0 0 20px rgba(0, 240, 255, 0.25)' }}
-          />
-          <h2 style={{ fontSize: '20px', fontWeight: 800, color: '#f1f7f9', margin: '0 0 8px' }}>SecuLense Financial Research</h2>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', marginTop: '14px', color: '#68d1b5', fontSize: '13px' }}>
-            <span className="ingestion-progress-spinner" style={{ width: '16px', height: '16px' }} />
-            <span>Initializing secure Lakehouse session...</span>
+      <div className="landing-splash-page">
+        <div className="landing-splash-grid" />
+        <div className="landing-splash-card">
+          <div className="landing-splash-logo-wrap">
+            <img
+              src={secuLenseLogo}
+              alt="SecuLense Logo"
+              className="landing-splash-logo"
+            />
+            <div className="landing-splash-glow" />
+          </div>
+          <h1 className="landing-splash-title">Secu<span>Lense</span></h1>
+          <div className="landing-splash-badge">Institutional Financial Lakehouse</div>
+          <p className="landing-splash-desc">
+            Multi-Horizon SEC Filing Risk Intelligence &amp; Quantitative Model Analytics
+          </p>
+
+          <div className="landing-splash-status">
+            <span className="ingestion-progress-spinner" style={{ width: '15px', height: '15px', borderWidth: '2px' }} />
+            <span key={splashStep} className="landing-splash-step-text">
+              {splashMessages[splashStep] || splashMessages[0]}
+            </span>
+          </div>
+
+          <div className="landing-splash-progress-track">
+            <div className="landing-splash-progress-bar" />
           </div>
         </div>
       </div>
@@ -1611,7 +1647,9 @@ function App() {
             <img src={secuLenseLogo} alt="SecuLense Logo" className="brand-icon" />
             <div>
               <b>SecuLense</b>
-              <small>Institutional Financial Platform</small>
+              <p>INTELLIGENT FINANCIAL RESEARCH
+                See Beyond the Numbers.
+                Analyze financial performance, uncover corporate risks, and transform complex market data into actionable insights.</p>
             </div>
           </div>
 
