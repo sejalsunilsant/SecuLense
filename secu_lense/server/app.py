@@ -123,11 +123,11 @@ def require_user(request: FastAPIRequest) -> dict:
     return user
 
 
-def load_all_datasets() -> dict:
+def load_all_datasets(force_reload: bool = False) -> dict:
     """Load tables either directly from gold Parquet or from dashboard.json with TTL caching."""
     global dataset_cache
     now = time.monotonic()
-    if dataset_cache and (now - dataset_cache[0] < CACHE_TTL):
+    if not force_reload and dataset_cache and (now - dataset_cache[0] < CACHE_TTL):
         return dataset_cache[1]
 
     data = {}
@@ -357,13 +357,20 @@ def auth_logout(request: FastAPIRequest, response: Response):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/data")
-def get_dashboard_data(_: dict = Depends(require_user)):
-    data = load_all_datasets()
+def get_dashboard_data(
+    response: Response,
+    refresh: bool = False,
+    _: dict = Depends(require_user),
+):
+    data = load_all_datasets(force_reload=refresh)
     if not data or not any(data.values()):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Lakehouse data is unavailable. Run the Medallion pipeline.",
         )
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
     return data
 
 
@@ -490,7 +497,7 @@ def background_ingest_company(ticker: str, force_refresh: bool = False) -> None:
 
         # Invalidate in-memory caches
         invalidate_dataset_cache()
-        load_all_datasets()
+        load_all_datasets(force_reload=True)
 
         # Reset semantic RAG index so SecuAI MCP tools immediately pick up new filings/risks
         try:
@@ -562,9 +569,11 @@ def ingest_company(
             }
 
         # 2. Idempotency check: if already in Gold Lakehouse and fresh, return existing data
-        data = load_all_datasets()
+        data = load_all_datasets(force_reload=True)
         existing_companies = {c.get("ticker"): c for c in data.get("companies", [])}
-        if clean_ticker in existing_companies and not req.force_refresh:
+        has_prices = any(p.get("ticker") == clean_ticker for p in data.get("daily_prices", []))
+        if clean_ticker in existing_companies and has_prices and not req.force_refresh:
+            invalidate_dataset_cache()
             response.status_code = status.HTTP_200_OK
             return {
                 "status": "ready",
@@ -583,6 +592,9 @@ def ingest_company(
             "progress": "Ingesting SEC EDGAR filings & market price series...",
         }
 
+    # Invalidate cache before launching
+    invalidate_dataset_cache()
+
     # 4. Enqueue background task
     background_tasks.add_task(background_ingest_company, clean_ticker, req.force_refresh)
 
@@ -594,16 +606,23 @@ def ingest_company(
 
 
 @app.get("/api/companies/status/{ticker}")
-def get_company_ingest_status(ticker: str, _: dict = Depends(require_user)):
+def get_company_ingest_status(
+    ticker: str,
+    response: Response,
+    _: dict = Depends(require_user),
+):
     """Check dynamic ingestion status for a company."""
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
     clean_ticker = ticker.strip().upper()
     with GLOBAL_INGESTION_LOCK:
         if clean_ticker in INGESTION_STATUS:
             return INGESTION_STATUS[clean_ticker]
 
-    data = load_all_datasets()
+    data = load_all_datasets(force_reload=True)
     existing_companies = {c.get("ticker"): c for c in data.get("companies", [])}
-    if clean_ticker in existing_companies:
+    has_prices = any(p.get("ticker") == clean_ticker for p in data.get("daily_prices", []))
+    if clean_ticker in existing_companies and has_prices:
         return {
             "status": "ready",
             "ticker": clean_ticker,

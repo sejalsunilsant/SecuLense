@@ -278,7 +278,15 @@ function LineChart({ rows, onPoint }) {
   );
 }
 
-function MarketChart({ rows, sma20, sma50, source }) {
+function MarketChart({ rows, sma20, sma50, source, isLoading }) {
+  if (isLoading) {
+    return (
+      <div className="empty" style={{ padding: '50px 20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+        <span className="ingestion-progress-spinner" style={{ width: '24px', height: '24px' }} />
+        <span style={{ color: '#45c99c', fontWeight: 600, fontSize: '13px' }}>Syncing Lakehouse Gold price series for {source || 'asset'}...</span>
+      </div>
+    );
+  }
   if (!rows || !rows.length) return <div className="empty">No daily price data is available for this company.</div>;
   const W = 900,
     H = 330,
@@ -414,7 +422,15 @@ function Score({ score }) {
   );
 }
 
-function RiskBars({ data }) {
+function RiskBars({ data, isLoading }) {
+  if (isLoading) {
+    return (
+      <div className="empty" style={{ padding: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
+        <span className="ingestion-progress-spinner" style={{ width: '16px', height: '16px' }} />
+        <span>Computing multi-theme risk classifications...</span>
+      </div>
+    );
+  }
   if (!data || !data.length) return <div className="empty">No risk score records available.</div>;
   const max = Math.max(...data.map((d) => d.score), 0.1);
   return (
@@ -439,7 +455,15 @@ function RiskBars({ data }) {
   );
 }
 
-function ReturnBars({ rows }) {
+function ReturnBars({ rows, isLoading, ticker }) {
+  if (isLoading) {
+    return (
+      <div className="empty" style={{ padding: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
+        <span className="ingestion-progress-spinner" style={{ width: '16px', height: '16px' }} />
+        <span>Evaluating empirical post-filing return observations for {ticker || 'asset'}...</span>
+      </div>
+    );
+  }
   if (!rows || !rows.length) return <div className="empty">No event study price observations.</div>;
   const byH = {};
   for (const r of rows) {
@@ -1042,6 +1066,7 @@ function App() {
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'TSLA', 'META']);
   const [ingestionBanner, setIngestionBanner] = useState(null);
+  const [isCompanyLoading, setIsCompanyLoading] = useState(false);
 
   useEffect(() => {
     function onKeyDown(e) {
@@ -1107,7 +1132,10 @@ function App() {
 
   async function reloadLakehouseData() {
     try {
-      const res = await fetch('/api/data');
+      const res = await fetch(`/api/data?t=${Date.now()}&refresh=1`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
+      });
       if (res.ok) {
         const payload = await res.json();
         setData(payload);
@@ -1219,8 +1247,10 @@ function App() {
     if (!targetTicker) return;
     const cleanTicker = targetTicker === 'All companies' ? 'AAPL' : targetTicker.trim().toUpperCase();
 
-    // Check if the ticker is already loaded in Gold tables
-    const alreadyIngested = (data?.companies || []).some((c) => c.ticker === cleanTicker);
+    // Check if the ticker is already fully loaded in Gold tables (both company record AND price series)
+    const hasCompany = (data?.companies || []).some((c) => c.ticker === cleanTicker);
+    const hasPrices = (data?.daily_prices || []).some((p) => p.ticker === cleanTicker);
+    const isFullyLoaded = hasCompany && hasPrices;
 
     setTicker(cleanTicker);
     setPage('Lense');
@@ -1235,8 +1265,14 @@ function App() {
       }, 100);
     }
 
-    // If company is not yet in Gold Lakehouse, trigger non-blocking auto-ingestion
-    if (!alreadyIngested && cleanTicker !== 'ALL COMPANIES') {
+    if (isFullyLoaded) {
+      setIsCompanyLoading(false);
+      return;
+    }
+
+    // If company is not yet in Gold Lakehouse, trigger dynamic auto-ingestion
+    if (cleanTicker !== 'ALL COMPANIES') {
+      setIsCompanyLoading(true);
       setIngestionBanner({
         ticker: cleanTicker,
         message: `Ingesting SEC EDGAR filings & market price data for ${cleanTicker}...`,
@@ -1253,6 +1289,7 @@ function App() {
 
         if (body.status === 'ready') {
           await reloadLakehouseData();
+          setIsCompanyLoading(false);
           setIngestionBanner({
             ticker: cleanTicker,
             message: `✓ ${cleanTicker} is ready in Lakehouse Gold.`,
@@ -1262,17 +1299,18 @@ function App() {
           return;
         }
 
-        // Poll for background ingestion completion (up to 15s)
+        // Poll for background ingestion completion (up to 20s)
         let attempts = 0;
         const interval = setInterval(async () => {
           attempts += 1;
           try {
-            const statusRes = await fetch(`/api/companies/status/${cleanTicker}`);
+            const statusRes = await fetch(`/api/companies/status/${cleanTicker}?t=${Date.now()}`);
             if (statusRes.ok) {
               const statusData = await statusRes.json();
               if (statusData.status === 'ready') {
                 clearInterval(interval);
                 await reloadLakehouseData();
+                setIsCompanyLoading(false);
                 setIngestionBanner({
                   ticker: cleanTicker,
                   message: `✓ ${cleanTicker} successfully processed through Bronze, Silver & Gold!`,
@@ -1281,12 +1319,13 @@ function App() {
                 setTimeout(() => setIngestionBanner(null), 4000);
               } else if (statusData.status === 'error') {
                 clearInterval(interval);
+                await reloadLakehouseData();
+                setIsCompanyLoading(false);
                 setIngestionBanner({
                   ticker: cleanTicker,
                   message: `Notice: Ingestion finished with note: ${statusData.error || 'standard market profile'}.`,
                   busy: false,
                 });
-                await reloadLakehouseData();
                 setTimeout(() => setIngestionBanner(null), 5000);
               }
             }
@@ -1294,13 +1333,15 @@ function App() {
             // Ignore temporary network glitch while polling
           }
 
-          if (attempts >= 15) {
+          if (attempts >= 20) {
             clearInterval(interval);
             await reloadLakehouseData();
+            setIsCompanyLoading(false);
             setIngestionBanner(null);
           }
-        }, 1000);
+        }, 800);
       } catch (ingestErr) {
+        setIsCompanyLoading(false);
         setIngestionBanner({
           ticker: cleanTicker,
           message: `Could not trigger ingestion for ${cleanTicker}: ${ingestErr.message}`,
@@ -1620,6 +1661,7 @@ function App() {
             data={data}
             activeSection={lenseSubSection}
             setActiveSection={setLenseSubSection}
+            isCompanyLoading={isCompanyLoading}
           />
         )}
 
@@ -1804,9 +1846,18 @@ function LenseView({
   data,
   activeSection,
   setActiveSection,
+  isCompanyLoading,
 }) {
   const isWatched = watchlist.includes(ticker);
   const curFund = fundamentals.at(-1);
+
+  const peerCompanies = useMemo(() => {
+    const list = [...companies];
+    if (company && company.ticker && !list.some((c) => c.ticker === company.ticker)) {
+      list.unshift(company);
+    }
+    return list;
+  }, [companies, company]);
 
   // Timeframe filter state (1M, 6M, 1Yr, 3Yr, 5Yr, Max)
   const [timeframe, setTimeframe] = useState('1Yr');
@@ -1915,6 +1966,30 @@ function LenseView({
           ))}
         </div>
       </div>
+
+      {/* Dynamic Lakehouse Ingestion Status Banner */}
+      {isCompanyLoading && (
+        <div style={{
+          background: 'linear-gradient(90deg, rgba(69, 201, 156, 0.12), rgba(20, 45, 68, 0.4))',
+          border: '1px solid rgba(69, 201, 156, 0.35)',
+          borderRadius: '10px',
+          padding: '16px 20px',
+          margin: '16px 0',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '14px',
+        }}>
+          <span className="ingestion-progress-spinner" style={{ width: '22px', height: '22px' }} />
+          <div>
+            <b style={{ color: '#45c99c', fontSize: '13px' }}>
+              Dynamic Medallion Lakehouse Sync in Progress for {ticker}
+            </b>
+            <p style={{ margin: '3px 0 0', fontSize: '11.5px', color: '#97b8cc' }}>
+              Standardizing SEC EDGAR filings, historical OHLCV pricing, and computing risk features through Bronze, Silver &amp; Gold layers...
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* -------------------- SECTION 1: COMPANY HEADER & KEY METRICS CARD (SCREENER STYLE) -------------------- */}
       <section className="screener-header-card">
@@ -2075,7 +2150,7 @@ function LenseView({
             </div>
           </div>
 
-          <MarketChart rows={filteredPrices} sma20={sma20} sma50={sma50} source={ticker} />
+          <MarketChart rows={filteredPrices} sma20={sma20} sma50={sma50} source={ticker} isLoading={isCompanyLoading} />
         </div>
 
         {/* Post-Filing Cumulative Abnormal Returns */}
@@ -2089,7 +2164,7 @@ function LenseView({
               </button>
             }
           >
-            <ReturnBars rows={events} />
+            <ReturnBars rows={events} isLoading={isCompanyLoading} ticker={ticker} />
             <div style={{ marginTop: '14px', fontSize: '11px', color: '#889fae', lineHeight: '1.5' }}>
               ℹ️ Cumulative returns are evaluated from the closing price on the official SEC filing date ($t_0$) across
               1-day, 5-day, 30-day, 60-day, and 90-day trading sessions.
@@ -2167,7 +2242,11 @@ function LenseView({
                 </div>
               </div>
             ))}
-            {!matchedDiffs.length && <div className="empty">No filing changes match the query.</div>}
+            {!matchedDiffs.length && (
+              <div className="empty">
+                {isCompanyLoading ? 'Synthesizing Item 1A & Item 7 sentence redlines from Lakehouse Gold...' : 'No filing changes match the query.'}
+              </div>
+            )}
           </div>
         </Card>
       </section>
@@ -2205,13 +2284,17 @@ function LenseView({
                   </div>
                 </div>
               ))}
-              {!risks.length && <div className="empty">No risk citations for this asset.</div>}
+              {!risks.length && (
+                <div className="empty">
+                  {isCompanyLoading ? 'Harvesting and attesting evidence-backed SEC risk disclosures...' : 'No risk citations for this asset.'}
+                </div>
+              )}
             </div>
           </Card>
 
           <div>
             <Card title="Risk Theme Severity Distribution" subtitle="System scoring across risk categories.">
-              <RiskBars data={topRisks} />
+              <RiskBars data={topRisks} isLoading={isCompanyLoading} />
             </Card>
 
             <div style={{ marginTop: '16px' }}>
@@ -2260,7 +2343,7 @@ function LenseView({
                 </tr>
               </thead>
               <tbody>
-                {companies.map((c) => {
+                {peerCompanies.map((c) => {
                   const isCur = c.ticker === ticker;
                   const cFund = (data?.fundamentals ?? []).filter((f) => f.ticker === c.ticker).at(-1);
                   return (
