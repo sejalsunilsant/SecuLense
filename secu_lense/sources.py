@@ -17,7 +17,7 @@ def fetch_yahoo_chart_api(ticker: str, range_str: str = "5y") -> pd.DataFrame:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker.upper()}?range={range_str}&interval=1d"
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
     try:
-        res = requests.get(url, headers=headers, timeout=15)
+        res = requests.get(url, headers=headers, timeout=4)
         if res.status_code != 200:
             log.warning("Yahoo chart API returned %s for %s", res.status_code, ticker)
             return pd.DataFrame()

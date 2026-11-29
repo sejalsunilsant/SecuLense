@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
+import secuLenseLogo from './assets/SecuLenseLogo.png';
 
 const PRIMARY_HUBS = [
   { id: 'Home', label: 'Home', icon: '⌂' },
@@ -65,30 +66,89 @@ function CompanySearchBar({
 }) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
+  const [apiResults, setApiResults] = useState([]);
+  const [isSearching, setIsSearching] = useState(false);
   const wrapRef = useRef(null);
+  const searchTimeoutRef = useRef(null);
 
-  const merged = useMemo(() => {
+  const localMap = useMemo(() => {
     const map = new Map();
     for (const c of trackedCompanies || []) {
-      map.set(c.ticker, c);
+      map.set(c.ticker, { ...c, is_ingested: true });
     }
     for (const c of allCompanies || []) {
-      if (!map.has(c.ticker)) {
-        map.set(c.ticker, c);
-      }
+      map.set(c.ticker, { ...c, is_ingested: true });
     }
-    return Array.from(map.values());
+    return map;
   }, [trackedCompanies, allCompanies]);
+
+  // Debounced API search across SEC EDGAR & global markets
+  useEffect(() => {
+    const q = query.trim();
+    if (!q || q.length < 1) {
+      setApiResults([]);
+      setIsSearching(false);
+      return;
+    }
+
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+    }
+
+    searchTimeoutRef.current = setTimeout(async () => {
+      try {
+        setIsSearching(true);
+        const res = await fetch(`/api/companies/search?query=${encodeURIComponent(q)}&limit=10`);
+        if (res.ok) {
+          const body = await res.json();
+          setApiResults(body.companies || []);
+        }
+      } catch (err) {
+        // Fallback gracefully to local matches
+      } finally {
+        setIsSearching(false);
+      }
+    }, 200);
+
+    return () => {
+      if (searchTimeoutRef.current) clearTimeout(searchTimeoutRef.current);
+    };
+  }, [query]);
 
   const matches = useMemo(() => {
     if (!query.trim()) return [];
     const q = query.toLowerCase().trim();
-    return merged.filter(
-      (c) =>
+    const list = [];
+    const seen = new Set();
+
+    // 1. Local already-ingested matches first
+    for (const c of localMap.values()) {
+      if (
         c.ticker.toLowerCase().includes(q) ||
         (c.company_name && c.company_name.toLowerCase().includes(q))
-    ).slice(0, 8);
-  }, [merged, query]);
+      ) {
+        list.push({ ...c, is_ingested: true });
+        seen.add(c.ticker);
+      }
+    }
+
+    // 2. Add API discovery matches
+    for (const r of apiResults) {
+      if (!seen.has(r.ticker)) {
+        list.push({
+          ticker: r.ticker,
+          company_name: r.company_name,
+          exchange: r.exchange,
+          sector: r.sector,
+          sec_applicable: r.sec_applicable,
+          is_ingested: false,
+        });
+        seen.add(r.ticker);
+      }
+    }
+
+    return list.slice(0, 8);
+  }, [query, localMap, apiResults]);
 
   useEffect(() => {
     function handleClickOutside(e) {
@@ -112,7 +172,7 @@ function CompanySearchBar({
   }
 
   return (
-    <div className={`search-input-wrap ${className}`} ref={wrapRef} style={style}>
+    <div className={`search-input-wrap ${className}`} ref={wrapRef} style={{ width: '100%', position: 'relative', display: 'flex', alignItems: 'center', ...style }}>
       <span className="search-icon">🔍</span>
       <input
         type="text"
@@ -127,7 +187,7 @@ function CompanySearchBar({
           if (query.trim()) setOpen(true);
         }}
         onKeyDown={handleKeyDown}
-        style={inputStyle}
+        style={{ width: '100%', boxSizing: 'border-box', paddingLeft: '38px', paddingRight: '16px', ...inputStyle }}
       />
       {open && matches.length > 0 && (
         <div className="search-autocomplete-dropdown">
@@ -145,7 +205,20 @@ function CompanySearchBar({
                 <span className="autocomplete-ticker">{c.ticker}</span>
                 <span className="autocomplete-name">{c.company_name}</span>
               </div>
-              <span className="autocomplete-badge">{c.exchange || 'SEC'}: {c.sector || 'Equities'}</span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                {c.is_ingested ? (
+                  <span className="autocomplete-badge-ingested" title="Ready in Lakehouse Gold">
+                    ✓ Lakehouse Gold
+                  </span>
+                ) : (
+                  <span className="autocomplete-badge-discover" title="Click to auto-fetch SEC filings & market data">
+                    ⚡ Auto-Ingest
+                  </span>
+                )}
+                <span className="autocomplete-badge">
+                  {c.exchange || (c.sec_applicable ? 'SEC' : 'Global')}
+                </span>
+              </div>
             </div>
           ))}
         </div>
@@ -205,7 +278,15 @@ function LineChart({ rows, onPoint }) {
   );
 }
 
-function MarketChart({ rows, sma20, sma50, source }) {
+function MarketChart({ rows, sma20, sma50, source, isLoading }) {
+  if (isLoading) {
+    return (
+      <div className="empty" style={{ padding: '50px 20px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px' }}>
+        <span className="ingestion-progress-spinner" style={{ width: '24px', height: '24px' }} />
+        <span style={{ color: '#45c99c', fontWeight: 600, fontSize: '13px' }}>Syncing Lakehouse Gold price series for {source || 'asset'}...</span>
+      </div>
+    );
+  }
   if (!rows || !rows.length) return <div className="empty">No daily price data is available for this company.</div>;
   const W = 900,
     H = 330,
@@ -341,7 +422,15 @@ function Score({ score }) {
   );
 }
 
-function RiskBars({ data }) {
+function RiskBars({ data, isLoading }) {
+  if (isLoading) {
+    return (
+      <div className="empty" style={{ padding: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
+        <span className="ingestion-progress-spinner" style={{ width: '16px', height: '16px' }} />
+        <span>Computing multi-theme risk classifications...</span>
+      </div>
+    );
+  }
   if (!data || !data.length) return <div className="empty">No risk score records available.</div>;
   const max = Math.max(...data.map((d) => d.score), 0.1);
   return (
@@ -366,7 +455,15 @@ function RiskBars({ data }) {
   );
 }
 
-function ReturnBars({ rows }) {
+function ReturnBars({ rows, isLoading, ticker }) {
+  if (isLoading) {
+    return (
+      <div className="empty" style={{ padding: '24px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
+        <span className="ingestion-progress-spinner" style={{ width: '16px', height: '16px' }} />
+        <span>Evaluating empirical post-filing return observations for {ticker || 'asset'}...</span>
+      </div>
+    );
+  }
   if (!rows || !rows.length) return <div className="empty">No event study price observations.</div>;
   const byH = {};
   for (const r of rows) {
@@ -697,7 +794,11 @@ function CopilotDrawer({
       <aside className={`copilot-drawer ${open ? 'open' : ''}`} aria-label="Secu AI Drawer">
         <div className="copilot-drawer-head">
           <div className="copilot-brand-wrap">
-            <div className="copilot-icon-badge"></div>
+            <img
+              src={secuLenseLogo}
+              alt="SecuLense Logo"
+              className="copilot-icon-badge"
+            />
             <div className="copilot-title-box">
               <b>Secu AI</b>
               <small>Evidence-backed SEC &amp; ML research intelligence</small>
@@ -964,6 +1065,8 @@ function App() {
   const [copilotBusy, setCopilotBusy] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
   const [watchlist, setWatchlist] = useState(['AAPL', 'MSFT', 'NVDA', 'AMZN', 'GOOGL', 'TSLA', 'META']);
+  const [ingestionBanner, setIngestionBanner] = useState(null);
+  const [isCompanyLoading, setIsCompanyLoading] = useState(false);
 
   useEffect(() => {
     function onKeyDown(e) {
@@ -1026,6 +1129,23 @@ function App() {
       active = false;
     };
   }, [auth.user]);
+
+  async function reloadLakehouseData() {
+    try {
+      const res = await fetch(`/api/data?t=${Date.now()}&refresh=1`, {
+        cache: 'no-store',
+        headers: { 'Cache-Control': 'no-cache', 'Pragma': 'no-cache' },
+      });
+      if (res.ok) {
+        const payload = await res.json();
+        setData(payload);
+        return payload;
+      }
+    } catch (err) {
+      console.warn('Error reloading Lakehouse dataset:', err);
+    }
+    return null;
+  }
 
   const companies = useMemo(() => data?.companies ?? [], [data]);
   const filings = useMemo(() => {
@@ -1123,21 +1243,112 @@ function App() {
     return { ...last, change, changePct };
   }, [prices]);
 
-  function handleSelectCompany(targetTicker, sectionId = 'overview') {
-    if (targetTicker && targetTicker !== 'All companies') {
-      setTicker(targetTicker);
-    } else if (ticker === 'All companies') {
-      setTicker('AAPL');
-    }
+  async function handleSelectCompany(targetTicker, sectionId = 'overview') {
+    if (!targetTicker) return;
+    const cleanTicker = targetTicker === 'All companies' ? 'AAPL' : targetTicker.trim().toUpperCase();
+
+    // Check if the ticker is already fully loaded in Gold tables (both company record AND price series)
+    const hasCompany = (data?.companies || []).some((c) => c.ticker === cleanTicker);
+    const hasPrices = (data?.daily_prices || []).some((p) => p.ticker === cleanTicker);
+    const isFullyLoaded = hasCompany && hasPrices;
+
+    setTicker(cleanTicker);
     setPage('Lense');
     setLenseSubSection(sectionId);
     setToolsDropdownOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+
     if (sectionId && sectionId !== 'overview') {
       setTimeout(() => {
         const el = document.getElementById(`lense-${sectionId}`);
         if (el) el.scrollIntoView({ behavior: 'smooth' });
       }, 100);
+    }
+
+    if (isFullyLoaded) {
+      setIsCompanyLoading(false);
+      return;
+    }
+
+    // If company is not yet in Gold Lakehouse, trigger dynamic auto-ingestion
+    if (cleanTicker !== 'ALL COMPANIES') {
+      setIsCompanyLoading(true);
+      setIngestionBanner({
+        ticker: cleanTicker,
+        message: `Ingesting SEC EDGAR filings & market price data for ${cleanTicker}...`,
+        busy: true,
+      });
+
+      try {
+        const res = await fetch('/api/companies/ingest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ticker: cleanTicker }),
+        });
+        const body = await res.json();
+
+        if (body.status === 'ready') {
+          await reloadLakehouseData();
+          setIsCompanyLoading(false);
+          setIngestionBanner({
+            ticker: cleanTicker,
+            message: `✓ ${cleanTicker} is ready in Lakehouse Gold.`,
+            busy: false,
+          });
+          setTimeout(() => setIngestionBanner(null), 3500);
+          return;
+        }
+
+        // Poll for background ingestion completion (up to 20s)
+        let attempts = 0;
+        const interval = setInterval(async () => {
+          attempts += 1;
+          try {
+            const statusRes = await fetch(`/api/companies/status/${cleanTicker}?t=${Date.now()}`);
+            if (statusRes.ok) {
+              const statusData = await statusRes.json();
+              if (statusData.status === 'ready') {
+                clearInterval(interval);
+                await reloadLakehouseData();
+                setIsCompanyLoading(false);
+                setIngestionBanner({
+                  ticker: cleanTicker,
+                  message: `✓ ${cleanTicker} successfully processed through Bronze, Silver & Gold!`,
+                  busy: false,
+                });
+                setTimeout(() => setIngestionBanner(null), 4000);
+              } else if (statusData.status === 'error') {
+                clearInterval(interval);
+                await reloadLakehouseData();
+                setIsCompanyLoading(false);
+                setIngestionBanner({
+                  ticker: cleanTicker,
+                  message: `Notice: Ingestion finished with note: ${statusData.error || 'standard market profile'}.`,
+                  busy: false,
+                });
+                setTimeout(() => setIngestionBanner(null), 5000);
+              }
+            }
+          } catch (pollErr) {
+            // Ignore temporary network glitch while polling
+          }
+
+          if (attempts >= 20) {
+            clearInterval(interval);
+            await reloadLakehouseData();
+            setIsCompanyLoading(false);
+            setIngestionBanner(null);
+          }
+        }, 800);
+      } catch (ingestErr) {
+        setIsCompanyLoading(false);
+        setIngestionBanner({
+          ticker: cleanTicker,
+          message: `Could not trigger ingestion for ${cleanTicker}: ${ingestErr.message}`,
+          busy: false,
+        });
+        setTimeout(() => setIngestionBanner(null), 4000);
+      }
     }
   }
 
@@ -1252,7 +1463,12 @@ function App() {
     return (
       <div className="auth-shell">
         <div className="auth-card" style={{ textAlign: 'center' }}>
-          <div className="brand-icon" style={{ margin: '0 auto 16px' }}>S</div>
+          <img
+            src={secuLenseLogo}
+            alt="SecuLense Logo"
+            className="brand-icon"
+            style={{ width: '48px', height: '48px', margin: '0 auto 16px', borderRadius: '12px', objectFit: 'cover' }}
+          />
           <h2>SecuLense Financial Research</h2>
           <p>Initializing secure Lakehouse session...</p>
         </div>
@@ -1273,12 +1489,18 @@ function App() {
 
   return (
     <div className="shell">
+      {ingestionBanner && (
+        <div className="ingestion-progress-banner">
+          {ingestionBanner.busy && <span className="ingestion-progress-spinner" />}
+          <span>{ingestionBanner.message}</span>
+        </div>
+      )}
       {/* -------------------- GLOBAL TOP NAVIGATION BAR (STICKY ACROSS ALL PAGES) -------------------- */}
       <header className="top-nav">
         {/* Left: Brand Logo & Main Tabs */}
         <div className="top-nav-left">
           <div className="top-nav-brand" onClick={() => setPage('Home')}>
-            <span className="brand-icon">S</span>
+            <img src={secuLenseLogo} alt="SecuLense Logo" className="brand-icon" />
             <div>
               <b>SecuLense</b>
               <small>Institutional Financial Platform</small>
@@ -1357,14 +1579,23 @@ function App() {
         </div>
 
         {/* Right: Global Company Search Bar, Lakehouse status, User Account */}
-        <div className="top-nav-right">
+        <div className="top-nav-right" style={{ flex: '1 1 auto', justifyContent: 'flex-end', maxWidth: '820px' }}>
           <CompanySearchBar
             placeholder="Search for a company (e.g. AAPL, NVDA)..."
             onSelect={handleSelectCompany}
             trackedCompanies={TRACKED_COMPANIES}
             allCompanies={companies}
-            style={{ width: '380px', maxWidth: '440px', flex: '1 1 340px' }}
-            inputStyle={{ height: '38px', fontSize: '12px', background: '#0a1724', borderColor: '#24455c', borderRadius: '10px' }}
+            style={{ width: '520px', maxWidth: '640px', flex: '1 1 380px' }}
+            inputStyle={{
+              height: '38px',
+              fontSize: '12.5px',
+              background: '#0a1724',
+              borderColor: '#24455c',
+              borderRadius: '10px',
+              width: '100%',
+              paddingLeft: '38px',
+              color: '#fff',
+            }}
           />
           <div className="freshness-pill">
             <span className="freshness-dot" />
@@ -1430,6 +1661,7 @@ function App() {
             data={data}
             activeSection={lenseSubSection}
             setActiveSection={setLenseSubSection}
+            isCompanyLoading={isCompanyLoading}
           />
         )}
 
@@ -1509,7 +1741,12 @@ function HomeView({ onSelectCompany, allCompanies }) {
   return (
     <div className="screener-home">
       <div className="screener-home-brand">
-        <div className="brand-icon" style={{ width: '48px', height: '48px', fontSize: '24px' }}>S</div>
+        <img
+          src={secuLenseLogo}
+          alt="SecuLense Logo"
+          className="brand-icon"
+          style={{ width: '56px', height: '56px', borderRadius: '14px', objectFit: 'cover' }}
+        />
         <div className="brand-logo-screener">
           Secu<span>Lense</span>
         </div>
@@ -1519,13 +1756,14 @@ function HomeView({ onSelectCompany, allCompanies }) {
       </p>
 
       {/* Prominent Screener Search Box */}
-      <div className="screener-home-search-box">
+      <div className="screener-home-search-box" style={{ maxWidth: '820px', width: '100%' }}>
         <CompanySearchBar
           placeholder="Search for a company..."
           onSelect={onSelectCompany}
           trackedCompanies={TRACKED_COMPANIES}
           allCompanies={allCompanies}
-          inputStyle={{ height: '52px', fontSize: '15px' }}
+          style={{ width: '100%' }}
+          inputStyle={{ height: '54px', fontSize: '15.5px', width: '100%' }}
           autoFocus={true}
         />
       </div>
@@ -1608,9 +1846,18 @@ function LenseView({
   data,
   activeSection,
   setActiveSection,
+  isCompanyLoading,
 }) {
   const isWatched = watchlist.includes(ticker);
   const curFund = fundamentals.at(-1);
+
+  const peerCompanies = useMemo(() => {
+    const list = [...companies];
+    if (company && company.ticker && !list.some((c) => c.ticker === company.ticker)) {
+      list.unshift(company);
+    }
+    return list;
+  }, [companies, company]);
 
   // Timeframe filter state (1M, 6M, 1Yr, 3Yr, 5Yr, Max)
   const [timeframe, setTimeframe] = useState('1Yr');
@@ -1719,6 +1966,30 @@ function LenseView({
           ))}
         </div>
       </div>
+
+      {/* Dynamic Lakehouse Ingestion Status Banner */}
+      {isCompanyLoading && (
+        <div style={{
+          background: 'linear-gradient(90deg, rgba(69, 201, 156, 0.12), rgba(20, 45, 68, 0.4))',
+          border: '1px solid rgba(69, 201, 156, 0.35)',
+          borderRadius: '10px',
+          padding: '16px 20px',
+          margin: '16px 0',
+          display: 'flex',
+          alignItems: 'center',
+          gap: '14px',
+        }}>
+          <span className="ingestion-progress-spinner" style={{ width: '22px', height: '22px' }} />
+          <div>
+            <b style={{ color: '#45c99c', fontSize: '13px' }}>
+              Dynamic Medallion Lakehouse Sync in Progress for {ticker}
+            </b>
+            <p style={{ margin: '3px 0 0', fontSize: '11.5px', color: '#97b8cc' }}>
+              Standardizing SEC EDGAR filings, historical OHLCV pricing, and computing risk features through Bronze, Silver &amp; Gold layers...
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* -------------------- SECTION 1: COMPANY HEADER & KEY METRICS CARD (SCREENER STYLE) -------------------- */}
       <section className="screener-header-card">
@@ -1879,7 +2150,7 @@ function LenseView({
             </div>
           </div>
 
-          <MarketChart rows={filteredPrices} sma20={sma20} sma50={sma50} source={ticker} />
+          <MarketChart rows={filteredPrices} sma20={sma20} sma50={sma50} source={ticker} isLoading={isCompanyLoading} />
         </div>
 
         {/* Post-Filing Cumulative Abnormal Returns */}
@@ -1893,7 +2164,7 @@ function LenseView({
               </button>
             }
           >
-            <ReturnBars rows={events} />
+            <ReturnBars rows={events} isLoading={isCompanyLoading} ticker={ticker} />
             <div style={{ marginTop: '14px', fontSize: '11px', color: '#889fae', lineHeight: '1.5' }}>
               ℹ️ Cumulative returns are evaluated from the closing price on the official SEC filing date ($t_0$) across
               1-day, 5-day, 30-day, 60-day, and 90-day trading sessions.
@@ -1971,7 +2242,11 @@ function LenseView({
                 </div>
               </div>
             ))}
-            {!matchedDiffs.length && <div className="empty">No filing changes match the query.</div>}
+            {!matchedDiffs.length && (
+              <div className="empty">
+                {isCompanyLoading ? 'Synthesizing Item 1A & Item 7 sentence redlines from Lakehouse Gold...' : 'No filing changes match the query.'}
+              </div>
+            )}
           </div>
         </Card>
       </section>
@@ -2009,13 +2284,17 @@ function LenseView({
                   </div>
                 </div>
               ))}
-              {!risks.length && <div className="empty">No risk citations for this asset.</div>}
+              {!risks.length && (
+                <div className="empty">
+                  {isCompanyLoading ? 'Harvesting and attesting evidence-backed SEC risk disclosures...' : 'No risk citations for this asset.'}
+                </div>
+              )}
             </div>
           </Card>
 
           <div>
             <Card title="Risk Theme Severity Distribution" subtitle="System scoring across risk categories.">
-              <RiskBars data={topRisks} />
+              <RiskBars data={topRisks} isLoading={isCompanyLoading} />
             </Card>
 
             <div style={{ marginTop: '16px' }}>
@@ -2064,7 +2343,7 @@ function LenseView({
                 </tr>
               </thead>
               <tbody>
-                {companies.map((c) => {
+                {peerCompanies.map((c) => {
                   const isCur = c.ticker === ticker;
                   const cFund = (data?.fundamentals ?? []).filter((f) => f.ticker === c.ticker).at(-1);
                   return (
@@ -3010,7 +3289,12 @@ function AuthScreen({ setup, busy, error, onSubmit }) {
       <div className="auth-grid" />
       <div className="auth-card">
         <div className="auth-brand">
-          <div className="brand-icon">S</div>
+          <img
+            src={secuLenseLogo}
+            alt="SecuLense Logo"
+            className="brand-icon"
+            style={{ width: '42px', height: '42px', borderRadius: '12px', objectFit: 'cover' }}
+          />
           <div>
             <b>SecuLense</b>
             <small>Institutional Financial Platform</small>

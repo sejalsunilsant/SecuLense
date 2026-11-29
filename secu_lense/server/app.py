@@ -13,21 +13,25 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import threading
 import time
+from typing import Any
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, HTTPException, Request as FastAPIRequest, Response, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request as FastAPIRequest, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from secu_lense import config
+from secu_lense.massive_guard import massive_guard
 from secu_lense.server.auth import AuthStore, COOKIE_NAME, SESSION_HOURS
 from secu_lense.sources import read_table
 
@@ -42,6 +46,8 @@ try:
         load_dotenv(ENV_FILE)
 except ImportError:
     dotenv_values = None
+
+log = logging.getLogger("secu_lense.server")
 
 TABLES = (
     "companies",
@@ -63,6 +69,15 @@ login_attempts: dict[str, list[float]] = {}
 signup_attempts: dict[str, list[float]] = {}
 dataset_cache: tuple[float, dict] | None = None
 CACHE_TTL = 300  # 5 minutes in-memory cache
+
+# Dynamic ingestion locks and tracking
+GLOBAL_INGESTION_LOCK = threading.Lock()
+INGESTING_TICKERS: set[str] = set()
+INGESTION_STATUS: dict[str, dict[str, Any]] = {}
+
+def invalidate_dataset_cache() -> None:
+    global dataset_cache
+    dataset_cache = None
 
 # Default user watchlist
 user_watchlists: dict[int, list[str]] = {}
@@ -110,11 +125,11 @@ def require_user(request: FastAPIRequest) -> dict:
     return user
 
 
-def load_all_datasets() -> dict:
+def load_all_datasets(force_reload: bool = False) -> dict:
     """Load tables either directly from gold Parquet or from dashboard.json with TTL caching."""
     global dataset_cache
     now = time.monotonic()
-    if dataset_cache and (now - dataset_cache[0] < CACHE_TTL):
+    if not force_reload and dataset_cache and (now - dataset_cache[0] < CACHE_TTL):
         return dataset_cache[1]
 
     data = {}
@@ -206,6 +221,11 @@ class WatchlistToggleRequest(BaseModel):
     action: str = "toggle"  # toggle, add, remove
 
 
+class CompanyIngestRequest(BaseModel):
+    ticker: str
+    force_refresh: bool = False
+
+
 class SparkSqlQueryRequest(BaseModel):
     query: str
     limit: int = 100
@@ -223,8 +243,16 @@ def health():
         "stack": "React + FastAPI (Python)",
         "version": "0.1.0",
         "lakehouse_engine": "PySpark & Databricks Delta Lake",
+        "market_data_provider": os.environ.get("MARKET_DATA_PROVIDER", "yfinance"),
+        "massive_quota": massive_guard.get_quota_status(),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/api/massive/quota")
+def get_massive_quota():
+    """Returns current Massive API usage, remaining quota, and cached tickers."""
+    return massive_guard.get_quota_status()
 
 
 # ---------------------------------------------------------------------------
@@ -339,13 +367,20 @@ def auth_logout(request: FastAPIRequest, response: Response):
 # ---------------------------------------------------------------------------
 
 @app.get("/api/data")
-def get_dashboard_data(_: dict = Depends(require_user)):
-    data = load_all_datasets()
+def get_dashboard_data(
+    response: Response,
+    refresh: bool = False,
+    _: dict = Depends(require_user),
+):
+    data = load_all_datasets(force_reload=refresh)
     if not data or not any(data.values()):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Lakehouse data is unavailable. Run the Medallion pipeline.",
         )
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
     return data
 
 
@@ -452,6 +487,166 @@ def toggle_watchlist(req: WatchlistToggleRequest, user: dict = Depends(require_u
 
 
 # ---------------------------------------------------------------------------
+# Dynamic Company Discovery & Data Fetching Endpoints
+# ---------------------------------------------------------------------------
+
+def background_ingest_company(ticker: str, force_refresh: bool = False) -> None:
+    from secu_lense.dynamic_fetcher import DynamicDataFetcher, CompanyResolver
+    from secu_lense.lakehouse import get_lakehouse_engine
+    import secu_lense.mcp_server as mcp_srv
+
+    clean_ticker = ticker.strip().upper()
+    try:
+        log.info("[Dynamic Ingestion] Starting background fetch for %s", clean_ticker)
+        resolver = CompanyResolver()
+        fetcher = DynamicDataFetcher(resolver=resolver)
+        data = fetcher.fetch_company_data(clean_ticker, force_refresh=force_refresh)
+
+        engine = get_lakehouse_engine()
+        merge_res = engine.merge_company_data(data)
+
+        # Invalidate in-memory caches
+        invalidate_dataset_cache()
+        load_all_datasets(force_reload=True)
+
+        # Reset semantic RAG index so SecuAI MCP tools immediately pick up new filings/risks
+        try:
+            mcp_srv._qdrant_indexed = False
+        except Exception:
+            pass
+
+        with GLOBAL_INGESTION_LOCK:
+            INGESTION_STATUS[clean_ticker] = {
+                "status": "ready",
+                "ticker": clean_ticker,
+                "company_name": data.get("company", {}).get("company_name", clean_ticker),
+                "completed_at": datetime.now(timezone.utc).isoformat(),
+                "duration_ms": merge_res.get("duration_ms", 0),
+                "sec_applicable": data.get("sec_applicable", False),
+                "tables": merge_res.get("tables", {}),
+            }
+        log.info("[Dynamic Ingestion] Successfully finished ingestion for %s", clean_ticker)
+    except Exception as exc:
+        log.exception("[Dynamic Ingestion] Failed background ingestion for %s: %s", clean_ticker, exc)
+        with GLOBAL_INGESTION_LOCK:
+            INGESTION_STATUS[clean_ticker] = {
+                "status": "error",
+                "ticker": clean_ticker,
+                "error": str(exc),
+                "failed_at": datetime.now(timezone.utc).isoformat(),
+            }
+    finally:
+        with GLOBAL_INGESTION_LOCK:
+            INGESTING_TICKERS.discard(clean_ticker)
+
+
+@app.get("/api/companies/search")
+def search_companies(query: str = "", limit: int = 10, _: dict = Depends(require_user)):
+    """Dynamic discovery: search across 10,000+ SEC public companies and global tickers."""
+    from secu_lense.dynamic_fetcher import CompanyResolver
+    resolver = CompanyResolver()
+    results = resolver.search(query=query, limit=limit)
+    return {
+        "query": query,
+        "count": len(results),
+        "companies": results,
+    }
+
+
+@app.post("/api/companies/ingest", status_code=status.HTTP_202_ACCEPTED)
+def ingest_company(
+    req: CompanyIngestRequest,
+    background_tasks: BackgroundTasks,
+    response: Response,
+    _: dict = Depends(require_user)
+):
+    """Automatically ingest company filings, OHLCV, fundamentals, and news into Medallion Lakehouse.
+    
+    Includes per-ticker lock to prevent duplicate concurrent jobs or Parquet write conflicts.
+    """
+    clean_ticker = req.ticker.strip().upper()
+    if not clean_ticker:
+        raise HTTPException(status_code=400, detail="Ticker symbol cannot be empty.")
+
+    with GLOBAL_INGESTION_LOCK:
+        # 1. Guard against concurrent duplicate requests
+        if clean_ticker in INGESTING_TICKERS:
+            return {
+                "status": "ingesting",
+                "ticker": clean_ticker,
+                "message": f"Ingestion for {clean_ticker} is already in progress.",
+                "already_running": True,
+            }
+
+        # 2. Idempotency check: if already in Gold Lakehouse and fresh, return existing data
+        data = load_all_datasets(force_reload=True)
+        existing_companies = {c.get("ticker"): c for c in data.get("companies", [])}
+        has_prices = any(p.get("ticker") == clean_ticker for p in data.get("daily_prices", []))
+        if clean_ticker in existing_companies and has_prices and not req.force_refresh:
+            invalidate_dataset_cache()
+            response.status_code = status.HTTP_200_OK
+            return {
+                "status": "ready",
+                "ticker": clean_ticker,
+                "company": existing_companies[clean_ticker],
+                "message": f"{clean_ticker} is already up to date in Gold Lakehouse.",
+                "cached": True,
+            }
+
+        # 3. Mark as currently ingesting with per-ticker guard
+        INGESTING_TICKERS.add(clean_ticker)
+        INGESTION_STATUS[clean_ticker] = {
+            "status": "ingesting",
+            "ticker": clean_ticker,
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "progress": "Ingesting SEC EDGAR filings & market price series...",
+        }
+
+    # Invalidate cache before launching
+    invalidate_dataset_cache()
+
+    # 4. Enqueue background task
+    background_tasks.add_task(background_ingest_company, clean_ticker, req.force_refresh)
+
+    return {
+        "status": "ingesting",
+        "ticker": clean_ticker,
+        "message": f"Background ingestion started for {clean_ticker}.",
+    }
+
+
+@app.get("/api/companies/status/{ticker}")
+def get_company_ingest_status(
+    ticker: str,
+    response: Response,
+    _: dict = Depends(require_user),
+):
+    """Check dynamic ingestion status for a company."""
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    clean_ticker = ticker.strip().upper()
+    with GLOBAL_INGESTION_LOCK:
+        if clean_ticker in INGESTION_STATUS:
+            return INGESTION_STATUS[clean_ticker]
+
+    data = load_all_datasets(force_reload=True)
+    existing_companies = {c.get("ticker"): c for c in data.get("companies", [])}
+    has_prices = any(p.get("ticker") == clean_ticker for p in data.get("daily_prices", []))
+    if clean_ticker in existing_companies and has_prices:
+        return {
+            "status": "ready",
+            "ticker": clean_ticker,
+            "company": existing_companies[clean_ticker],
+        }
+
+    return {
+        "status": "not_ingested",
+        "ticker": clean_ticker,
+        "message": f"{clean_ticker} has not been ingested yet.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Market Data Endpoint
 # ---------------------------------------------------------------------------
 
@@ -481,64 +676,7 @@ def get_market_data(ticker: str, _: dict = Depends(require_user)):
         return res
 
     api_key = get_massive_api_key()
-    if not api_key:
-        return {"provider_configured": False, "results": []}
-
-    today = datetime.now(ZoneInfo("America/New_York")).date()
-    start = today - timedelta(days=370)
-    query = urlencode({"adjusted": "true", "sort": "asc", "limit": "5000"})
-    url = f"https://api.massive.com/v2/aggs/ticker/{ticker}/range/1/day/{start.isoformat()}/{today.isoformat()}?{query}"
-    req = Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "SecuLense local research dashboard",
-            "Authorization": f"Bearer {api_key}",
-        },
-    )
-    try:
-        with urlopen(req, timeout=12) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        return {
-            "provider_configured": True,
-            "error": f"Could not fetch Massive daily prices ({type(exc).__name__}).",
-            "results": [],
-        }
-
-    if payload.get("status") not in {"OK", "DELAYED"}:
-        return {
-            "provider_configured": True,
-            "error": str(payload.get("message") or payload.get("status") or "Provider returned no price data."),
-            "results": [],
-        }
-
-    results = []
-    for row in payload.get("results", []):
-        try:
-            stamp = datetime.fromtimestamp(float(row["t"]) / 1000, tz=timezone.utc).astimezone(ZoneInfo("America/New_York"))
-            results.append({
-                "ticker": ticker,
-                "trade_date": stamp.date().isoformat(),
-                "open": row.get("o"),
-                "high": row.get("h"),
-                "low": row.get("l"),
-                "close": row.get("c"),
-                "adjusted_close": row.get("c"),
-                "volume": row.get("v"),
-                "data_source": "Massive real market data",
-                "is_synthetic": False,
-            })
-        except (KeyError, TypeError, ValueError, OSError):
-            continue
-
-    res = {
-        "provider_configured": True,
-        "source": "Massive",
-        "data_mode": "live_provider",
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-        "results": results,
-    }
+    res = massive_guard.fetch_market_data(ticker=ticker, api_key=api_key)
     market_cache[ticker] = (time.monotonic(), res)
     return res
 
@@ -809,10 +947,11 @@ from secu_lense.copilot import (
     build_out_of_domain_response,
     run_groq_agentic_loop,
     resolve_financial_concept,
+    lint_markdown_nested_lists,
 )
 
 
-def orchestrate_chat(req: CopilotRequest) -> dict:
+def _orchestrate_chat_inner(req: CopilotRequest) -> dict:
     q = req.question.strip()
     q_lower = q.lower()
     data = load_all_datasets()
@@ -1430,6 +1569,16 @@ def orchestrate_chat(req: CopilotRequest) -> dict:
             "What was Apple's gross margin trajectory?",
         ],
     }
+
+
+def orchestrate_chat(req: CopilotRequest) -> dict:
+    res = _orchestrate_chat_inner(req)
+    if isinstance(res, dict):
+        if "answer" in res and isinstance(res["answer"], str):
+            res["answer"] = lint_markdown_nested_lists(res["answer"])
+        if "answer_markdown" in res and isinstance(res["answer_markdown"], str):
+            res["answer_markdown"] = lint_markdown_nested_lists(res["answer_markdown"])
+    return res
 
 
 @app.post("/api/copilot/ask")
