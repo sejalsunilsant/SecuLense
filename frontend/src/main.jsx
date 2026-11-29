@@ -3,16 +3,120 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 import secuLenseLogo from './assets/SecuLenseLogo.png';
 
+// ===========================================================================
+// Theme-Aligned SVG Icons (SecuLense Institutional FinTech Terminal Theme)
+// ===========================================================================
+
+export function SearchIcon({ size = 15, color = 'currentColor', className = '', style = {} }) {
+  return (
+    <svg
+      className={`secu-search-svg ${className}`}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0, ...style }}
+    >
+      <circle
+        cx="11"
+        cy="11"
+        r="7.5"
+        stroke={color}
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+      <circle
+        cx="11"
+        cy="11"
+        r="3"
+        stroke={color}
+        strokeWidth="1.2"
+        strokeDasharray="2 2"
+        opacity="0.5"
+      />
+      <line
+        x1="16.5"
+        y1="16.5"
+        x2="21.5"
+        y2="21.5"
+        stroke={color}
+        strokeWidth="2.4"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function ToolsIcon({ size = 15, color = 'currentColor', className = '', style = {} }) {
+  return (
+    <svg
+      className={`secu-tools-svg ${className}`}
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      style={{ display: 'inline-block', verticalAlign: 'middle', flexShrink: 0, ...style }}
+    >
+      <defs>
+        <linearGradient id="secuToolsGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+          <stop offset="0%" stopColor="#00f0ff" />
+          <stop offset="100%" stopColor="#10b981" />
+        </linearGradient>
+      </defs>
+      <line
+        x1="4"
+        y1="7"
+        x2="20"
+        y2="7"
+        stroke={color === 'currentColor' ? 'url(#secuToolsGrad)' : color}
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+      <circle
+        cx="15"
+        cy="7"
+        r="2.8"
+        fill="#07111c"
+        stroke={color === 'currentColor' ? '#00f0ff' : color}
+        strokeWidth="2"
+      />
+      <line
+        x1="4"
+        y1="17"
+        x2="20"
+        y2="17"
+        stroke={color === 'currentColor' ? 'url(#secuToolsGrad)' : color}
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+      <circle
+        cx="9"
+        cy="17"
+        r="2.8"
+        fill="#07111c"
+        stroke={color === 'currentColor' ? '#10b981' : color}
+        strokeWidth="2"
+      />
+      <path
+        d="M12 10.5v3m-1.5-1.5h3"
+        stroke={color === 'currentColor' ? '#00f0ff' : color}
+        strokeWidth="1.8"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
 const PRIMARY_HUBS = [
   { id: 'Home', label: 'Home', icon: '⌂' },
   { id: 'Lense', label: 'Lense', icon: '◉' },
-  { id: 'Tools', label: 'Tools', icon: '⚡', hasDropdown: true },
+  { id: 'Tools', label: 'Tools', icon: '⚙', hasDropdown: true },
 ];
 
 const PAGE_ICONS = {
   'Home': '⌂',
   'Lense': '◉',
-  'Tools': '⚡',
+  'Tools': '⚙',
   'Data Provenance': '✓',
 };
 
@@ -173,7 +277,7 @@ function CompanySearchBar({
 
   return (
     <div className={`search-input-wrap ${className}`} ref={wrapRef} style={{ width: '100%', position: 'relative', display: 'flex', alignItems: 'center', ...style }}>
-      <span className="search-icon">🔍</span>
+      <span className="search-icon" aria-hidden="true"><SearchIcon size={16} /></span>
       <input
         type="text"
         placeholder={placeholder}
@@ -927,7 +1031,7 @@ function CopilotDrawer({
                   <span className="copilot-tools-label">Tools:</span>
                   {m.tool_calls_used.map((tool, tIdx) => (
                     <span key={tIdx} className="copilot-tool-pill">
-                      {tool.includes('search') ? '🔍' : tool.includes('predict') ? '⚡' : tool.includes('compare') ? '⚖️' : tool.includes('snapshot') ? '📊' : '🛠️'} {tool}
+                      {tool.includes('search') ? <SearchIcon size={11} style={{ marginRight: '3px' }} /> : tool.includes('predict') ? <ToolsIcon size={11} color="#00f0ff" style={{ marginRight: '3px' }} /> : tool.includes('compare') ? '⚖️' : tool.includes('snapshot') ? '📊' : <ToolsIcon size={11} color="#10b981" style={{ marginRight: '3px' }} />} {tool}
                     </span>
                   ))}
                 </div>
@@ -1541,7 +1645,7 @@ function App() {
                 className={`top-nav-tab ${page === 'Tools' ? 'active' : ''}`}
                 onClick={() => setToolsDropdownOpen((prev) => !prev)}
               >
-                <span className="tab-icon">⚡</span>
+                <span className="tab-icon"><ToolsIcon size={14} color="#00f0ff" /></span>
                 <span>Tools ▾</span>
               </button>
               {toolsDropdownOpen && (
@@ -1556,7 +1660,10 @@ function App() {
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
                   >
-                    <b>⚡ SecuGuide</b>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <ToolsIcon size={14} color="#00f0ff" />
+                      <b>SecuGuide</b>
+                    </div>
                     <small>Intelligence Lab &amp; Multi-Task ML Suite</small>
                   </button>
                   <button
@@ -1569,7 +1676,10 @@ function App() {
                       window.scrollTo({ top: 0, behavior: 'smooth' });
                     }}
                   >
-                    <b>🎓 SecuMentor (Pro)</b>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <span style={{ fontSize: '13px' }}>🎓</span>
+                      <b>SecuMentor (Pro)</b>
+                    </div>
                     <small>Interactive Learning Hub &amp; Checklist</small>
                   </button>
                 </div>
@@ -2180,21 +2290,24 @@ function LenseView({
           subtitle="Sentence-level diffs across Form 10-K & 10-Q disclosures in Item 1A & Item 7."
           action={
             <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-              <input
-                type="text"
-                placeholder="Search altered sentences..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                style={{
-                  background: '#0a1622',
-                  border: '1px solid #1e3547',
-                  borderRadius: '6px',
-                  padding: '5px 10px',
-                  color: '#fff',
-                  fontSize: '11px',
-                  width: '180px',
-                }}
-              />
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <SearchIcon size={13} style={{ position: 'absolute', left: '10px', color: '#688496', pointerEvents: 'none' }} />
+                <input
+                  type="text"
+                  placeholder="Search altered sentences..."
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  style={{
+                    background: '#0a1622',
+                    border: '1px solid #1e3547',
+                    borderRadius: '6px',
+                    padding: '5px 10px 5px 28px',
+                    color: '#fff',
+                    fontSize: '11px',
+                    width: '190px',
+                  }}
+                />
+              </div>
               <button className="download-btn" onClick={() => downloadCsv(`seculense_${ticker}_diffs.csv`, diffs)}>
                 ↓ Export Diffs CSV
               </button>
@@ -2430,31 +2543,38 @@ function ToolsView({ toolSubPage, setToolSubPage, companies, activeTicker, onSel
   return (
     <div className="tools-container" style={{ maxWidth: '1400px', margin: '0 auto', padding: '20px 24px 60px' }}>
       {/* Workspace Sub-Navigation Switcher */}
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '22px', borderBottom: '1px solid #1c2b38', paddingBottom: '14px' }}>
-        <div>
-          <h2 style={{ fontSize: '20px', fontWeight: 800, color: '#f1f7f9', margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <span>🛠️ Research Tools &amp; Intelligence Labs</span>
-          </h2>
-          <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#829bb0' }}>
-            Multi-task ML inference, stress scenario simulation, and the institutional investor learning academy.
-          </p>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '22px', borderBottom: '1px solid #1c2b38', paddingBottom: '14px', flexWrap: 'wrap', gap: '14px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+          <div className="tools-theme-badge">
+            <ToolsIcon size={22} />
+          </div>
+          <div>
+            <h2 style={{ fontSize: '20px', fontWeight: 800, color: '#f1f7f9', margin: 0 }}>
+              Research Tools &amp; Intelligence Labs
+            </h2>
+            <p style={{ margin: '4px 0 0 0', fontSize: '12px', color: '#829bb0' }}>
+              Multi-task ML inference, stress scenario simulation, and the institutional investor learning academy.
+            </p>
+          </div>
         </div>
         <div style={{ display: 'flex', gap: '8px', background: '#0a141d', padding: '4px', borderRadius: '10px', border: '1px solid #1c3040' }}>
           <button
             type="button"
             className={`timeframe-btn ${toolSubPage === 'SecuGuide' ? 'active' : ''}`}
             onClick={() => setToolSubPage('SecuGuide')}
-            style={{ padding: '8px 16px', fontSize: '12px', fontWeight: 650 }}
+            style={{ padding: '8px 16px', fontSize: '12px', fontWeight: 650, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
           >
-            ⚡ SecuGuide (Intelligence Lab)
+            <ToolsIcon size={13} color={toolSubPage === 'SecuGuide' ? '#00f0ff' : 'currentColor'} />
+            <span>SecuGuide (Intelligence Lab)</span>
           </button>
           <button
             type="button"
             className={`timeframe-btn ${toolSubPage === 'SecuMentor' ? 'active' : ''}`}
             onClick={() => setToolSubPage('SecuMentor')}
-            style={{ padding: '8px 16px', fontSize: '12px', fontWeight: 650 }}
+            style={{ padding: '8px 16px', fontSize: '12px', fontWeight: 650, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
           >
-            🎓 SecuMentor (Pro Learning Hub)
+            <span>🎓</span>
+            <span>SecuMentor (Pro Learning Hub)</span>
           </button>
         </div>
       </div>
@@ -2510,16 +2630,17 @@ function SecuMentorView({ onSelectCompany }) {
             ['how_to_read', '📖 1. How to Read 10-K & 10-Q Filings'],
             ['ratios_decoded', '📊 2. Essential Financial Ratios Decoded'],
             ['checklist', '✅ 3. Step-by-Step Research Checklist'],
-            ['case_studies', '🔍 4. Real-World Case Studies (AAPL & NVDA)'],
+            ['case_studies', '🔬 4. Real-World Case Studies (AAPL & NVDA)'],
           ].map(([id, label]) => (
             <button
               key={id}
               type="button"
               className={`timeframe-btn ${activeModule === id ? 'active' : ''}`}
               onClick={() => setActiveModule(id)}
-              style={{ padding: '8px 14px', fontSize: '11px', fontWeight: 650 }}
+              style={{ padding: '8px 14px', fontSize: '11px', fontWeight: 650, display: 'inline-flex', alignItems: 'center', gap: '6px' }}
             >
-              {label}
+              {id === 'case_studies' && <SearchIcon size={12} color={activeModule === id ? '#00f0ff' : 'currentColor'} />}
+              <span>{label.replace('🔬 ', '')}</span>
             </button>
           ))}
         </div>
@@ -2734,8 +2855,11 @@ function SecuMentorView({ onSelectCompany }) {
             <p style={{ fontSize: '12px', color: '#a0b8c9', lineHeight: '1.6', margin: '0 0 14px 0' }}>
               In its latest Form 10-K, Apple disclosed heightened antitrust scrutiny from both the U.S. Department of Justice and the European Commission regarding App Store developer fee structures and ecosystem gating.
             </p>
-            <div style={{ background: '#060d13', padding: '12px', borderRadius: '8px', fontSize: '11px', color: '#88e0c8', lineHeight: '1.6', marginBottom: '12px' }}>
-              🔍 <b>Analyst Takeaway:</b> While hardware revenues fluctuate with device upgrade cycles, Apple's services segment boasts an exceptional gross margin (&gt;70%), insulating overall profitability against regulatory penalties.
+            <div style={{ background: '#060d13', padding: '12px', borderRadius: '8px', fontSize: '11px', color: '#88e0c8', lineHeight: '1.6', marginBottom: '12px', display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+              <SearchIcon size={14} color="#00f0ff" style={{ marginTop: '2px' }} />
+              <div>
+                <b>Analyst Takeaway:</b> While hardware revenues fluctuate with device upgrade cycles, Apple's services segment boasts an exceptional gross margin (&gt;70%), insulating overall profitability against regulatory penalties.
+              </div>
             </div>
             <div style={{ fontSize: '11px', color: '#7a91a0' }}>
               Key Metrics: P/E: <b>32.4x</b> · Operating Margin: <b>30.7%</b> · FCF: <b>$108.8 B</b>
@@ -2761,8 +2885,11 @@ function SecuMentorView({ onSelectCompany }) {
             <p style={{ fontSize: '12px', color: '#a0b8c9', lineHeight: '1.6', margin: '0 0 14px 0' }}>
               NVIDIA's recent Form 10-Q Item 1A introduced material disclosures regarding U.S. export licensing restrictions on advanced AI compute clusters shipped to specific overseas geographic jurisdictions.
             </p>
-            <div style={{ background: '#060d13', padding: '12px', borderRadius: '8px', fontSize: '11px', color: '#f3b749', lineHeight: '1.6', marginBottom: '12px' }}>
-              🔍 <b>Analyst Takeaway:</b> Massive data center hyperscaler demand propelled gross margins past 70%, but linguistic novelty scores surged to 0.78, alerting investors to geopolitical tail risk.
+            <div style={{ background: '#060d13', padding: '12px', borderRadius: '8px', fontSize: '11px', color: '#f3b749', lineHeight: '1.6', marginBottom: '12px', display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+              <SearchIcon size={14} color="#f59e0b" style={{ marginTop: '2px' }} />
+              <div>
+                <b>Analyst Takeaway:</b> Massive data center hyperscaler demand propelled gross margins past 70%, but linguistic novelty scores surged to 0.78, alerting investors to geopolitical tail risk.
+              </div>
             </div>
             <div style={{ fontSize: '11px', color: '#7a91a0' }}>
               Key Metrics: P/E: <b>52.1x</b> · Gross Margin: <b>75.3%</b> · Novelty: <b>0.78</b>
