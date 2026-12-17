@@ -244,16 +244,29 @@ def _event_price_features(
 def _event_targets(
     filing_date: Any,
     price_frame: pd.DataFrame,
+    *args: Any,
     threshold: float = -0.03,
     benchmark_frame: pd.DataFrame | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """Calculate multi-horizon post-filing returns, abnormal alpha, realized volatility, and drawdowns."""
-    if isinstance(threshold, pd.DataFrame):
-        benchmark_frame = threshold
-        threshold = -0.03
-    elif isinstance(benchmark_frame, (int, float)):
-        threshold = float(benchmark_frame)
-        benchmark_frame = None
+    if "threshold" in kwargs:
+        threshold = float(kwargs["threshold"])
+    if "benchmark_frame" in kwargs:
+        benchmark_frame = kwargs["benchmark_frame"]
+
+    if len(args) == 1:
+        if isinstance(args[0], (int, float)):
+            threshold = float(args[0])
+        elif isinstance(args[0], pd.DataFrame):
+            benchmark_frame = args[0]
+    elif len(args) >= 2:
+        if isinstance(args[0], (int, float)):
+            threshold = float(args[0])
+            benchmark_frame = args[1]
+        else:
+            benchmark_frame = args[0]
+            threshold = float(args[1])
     p = price_frame.dropna(subset=["trade_date"]).sort_values("trade_date").reset_index(drop=True)
     pxcol = "adjusted_close" if "adjusted_close" in p.columns and p.adjusted_close.notna().any() else "close"
     p[pxcol] = pd.to_numeric(p[pxcol], errors="coerce")
@@ -430,7 +443,7 @@ def build_ml_dataset(
 
         stock_prices = price_map.get(ticker, prices.iloc[:0])
         market = _event_price_features(fd, stock_prices, benchmark_prices)
-        targets = _event_targets(fd, stock_prices, benchmark_prices, threshold=threshold)
+        targets = _event_targets(fd, stock_prices, benchmark_frame=benchmark_prices, threshold=threshold)
 
         cats_count = {c: int(r.get(c, 0) or 0) for c in risk_base.columns if c.startswith("risk_category_")}
         severity = float(r.get("mean_severity_score", np.nan)) if pd.notna(r.get("mean_severity_score")) else 0.5
