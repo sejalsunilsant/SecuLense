@@ -16,7 +16,30 @@ from typing import Any, List, Optional
 try:
     from mcp.server import MCPServer
 except ImportError:
-    from mcp.server.mcpserver import MCPServer
+    try:
+        from mcp.server.mcpserver import MCPServer
+    except ImportError:
+        try:
+            from mcp.server.fastmcp import FastMCP as MCPServer
+        except ImportError:
+            class MCPServer:
+                """Fallback shim so copilot tools work even if the mcp SDK is not installed."""
+
+                def __init__(self, name: str):
+                    self.name = name
+
+                def tool(self, *args: Any, **kwargs: Any):
+                    def decorator(fn):
+                        return fn
+                    return decorator
+
+                def resource(self, *args: Any, **kwargs: Any):
+                    def decorator(fn):
+                        return fn
+                    return decorator
+
+                async def run_stdio_async(self) -> None:
+                    raise RuntimeError("Install the 'mcp' package to run the standalone MCP stdio server.")
 
 from secu_lense.server.app import load_all_datasets
 from secu_lense.ml_pipeline import predict_filing_risk
